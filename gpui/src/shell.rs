@@ -212,7 +212,17 @@ fn with_main_view(cx: &mut App, update: impl FnOnce(&mut MainView, &mut Context<
 
 fn dispatch(event: Event, cx: &mut App) {
     match event {
-        Event::Show => show(cx),
+        Event::Show => {
+            show(cx);
+            if let (Some(window), Some(view)) = {
+                let shell = cx.global::<Shell>();
+                (shell.main_window, shell.view.clone())
+            } {
+                let _ = window.update(cx, |_, window, cx| {
+                    view.update(cx, |view, cx| view.refresh_pairing_on_show(window, cx));
+                });
+            }
+        }
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         Event::Hide => {
             let shell = cx.global::<Shell>();

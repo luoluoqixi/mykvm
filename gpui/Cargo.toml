@@ -1,6 +1,6 @@
 [package]
 name = "mykvm-gpui"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 default-run = "mykvm-gpui"
 publish = false
@@ -10,7 +10,11 @@ license-file = "../LICENSE"
 [package.metadata.bundle]
 name = "MyKVM GPUI"
 identifier = "com.xzhpl.mykvm.gpui"
-icon = ["../src-tauri/icons/icon.ico", "../src-tauri/icons/icon.icns", "../src-tauri/icons/icon.png"]
+icon = [
+    "../src-tauri/icons/icon.ico",
+    "../src-tauri/icons/icon.icns",
+    "../src-tauri/icons/icon.png",
+]
 category = "Utility"
 
 [dependencies]
@@ -33,7 +37,12 @@ rcgen = "0.13"
 base64 = "0.22"
 socket2 = "0.6"
 if-addrs = "0.13"
-tokio = { version = "1.52", features = ["rt-multi-thread", "io-util", "sync", "time"] }
+tokio = { version = "1.52", features = [
+    "rt-multi-thread",
+    "io-util",
+    "sync",
+    "time",
+] }
 
 [build-dependencies]
 quote = "1"
@@ -45,7 +54,10 @@ embed-resource = "3.0.12"
 [target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
 global-hotkey = "0.8"
 tray-icon = { version = "0.25.1", default-features = false }
-image = { version = "0.25", default-features = false, features = ["png", "bmp"] }
+image = { version = "0.25", default-features = false, features = [
+    "png",
+    "bmp",
+] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10"
@@ -54,6 +66,44 @@ foreign-types = "0.5"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-service = "0.8.1"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_DataExchange", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_Pipes", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_RemoteDesktop", "Win32_System_Services", "Win32_System_Shutdown", "Win32_System_StationsAndDesktops", "Win32_System_Threading", "Win32_System_SystemInformation", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
-windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Ole", "Win32_System_DataExchange", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging", "Win32_System_SystemServices"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_DataExchange",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Pipes",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Services",
+    "Win32_System_Shutdown",
+    "Win32_System_StationsAndDesktops",
+    "Win32_System_Threading",
+    "Win32_System_SystemInformation",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Ole",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_SystemServices",
+] }
 windows-core = "0.61"

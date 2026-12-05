@@ -47,6 +47,8 @@ macro_rules! localized_format {
     };
 }
 
+mod layout;
+mod pairing;
 mod settings;
 
 actions!(mykvm, [ZoomIn, ZoomOut, ResetZoom]);
@@ -63,11 +65,11 @@ pub(crate) struct MainView {
     snapshot: AppStateSnapshot,
     page: Page,
     host: Entity<InputState>,
-    code: Entity<InputState>,
+    pairing: pairing::PairingState,
     position_x: Entity<InputState>,
     position_y: Entity<InputState>,
-    pairing_host: Option<String>,
     selected_screen: Option<String>,
+    screen_press: Point<Pixels>,
     transfer: Option<crate::FileTransferProgress>,
     notice: Option<String>,
     busy: Option<&'static str>,
@@ -123,12 +125,12 @@ impl MainView {
             }
         });
         let settings = settings::SettingsState::new(&app, &snapshot.layout, window, cx);
-        let refresh = cx.spawn(async move |view, cx| loop {
+        let refresh = cx.spawn_in(window, async move |view, cx| loop {
             cx.background_executor()
                 .timer(Duration::from_millis(900))
                 .await;
             let sample = view
-                .update(cx, |view, _| {
+                .update_in(cx, |view, _, _| {
                     view.page == Page::Settings && view.snapshot.layout.performance_monitor
                 })
                 .unwrap_or(false);
@@ -142,9 +144,10 @@ impl MainView {
                 })
                 .await;
             if view
-                .update(cx, |view, cx| {
+                .update_in(cx, |view, window, cx| {
                     view.snapshot = snapshot;
                     view.settings.record_performance(performance);
+                    view.sync_pairing_dialog(window, cx);
                     cx.notify();
                 })
                 .is_err()
@@ -160,13 +163,11 @@ impl MainView {
                 InputState::new(window, cx)
                     .placeholder(locale.label("IP 地址或主机名", "IP address or hostname"))
             }),
-            code: cx.new(|cx| {
-                InputState::new(window, cx).placeholder(locale.label("配对码", "Pairing code"))
-            }),
+            pairing: pairing::PairingState::new(locale, window, cx),
             position_x: cx.new(|cx| InputState::new(window, cx).placeholder("X")),
             position_y: cx.new(|cx| InputState::new(window, cx).placeholder("Y")),
-            pairing_host: None,
             selected_screen: None,
+            screen_press: Point::default(),
             transfer: None,
             notice: None,
             busy: None,
@@ -259,63 +260,6 @@ impl MainView {
         );
     }
 
-    fn pair(&mut self, host: String, cx: &mut Context<Self>) {
-        let locale = self.locale();
-        if host.is_empty() {
-            self.notice(
-                locale
-                    .label(
-                        "请输入设备的 IP 地址或主机名。",
-                        "Enter the device’s IP address or hostname.",
-                    )
-                    .into(),
-                cx,
-            );
-            return;
-        }
-        self.run(
-            locale.label("正在请求配对…", "Requesting pairing…"),
-            move |app| {
-                crate::request_lan_pairing(host.clone(), app.state())?;
-                Ok(host)
-            },
-            |this, host, _| this.pairing_host = Some(host),
-            cx,
-        );
-    }
-
-    fn confirm_pair(&mut self, cx: &mut Context<Self>) {
-        let locale = self.locale();
-        let Some(host) = self.pairing_host.clone() else {
-            return;
-        };
-        let code = self.code.read(cx).value().trim().to_owned();
-        if code.len() != 6 || !code.bytes().all(|byte| byte.is_ascii_digit()) {
-            self.notice(
-                locale
-                    .label(
-                        "请输入受控端显示的 6 位数字。",
-                        "Enter the 6-digit code shown on the client.",
-                    )
-                    .into(),
-                cx,
-            );
-            return;
-        }
-        self.run(
-            locale.label("正在确认配对…", "Confirming pairing…"),
-            move |app| {
-                let peer = crate::confirm_lan_pairing(host, code, app.state())?;
-                add_peer(&app, peer)
-            },
-            |this, (), _| {
-                this.pairing_host = None;
-                this.page = Page::Layout;
-            },
-            cx,
-        );
-    }
-
     fn show_screen(&mut self, screen: &Screen, window: &mut Window, cx: &mut Context<Self>) {
         self.selected_screen = Some(screen.id.clone());
         self.position_x.update(cx, |input, cx| {
@@ -343,7 +287,9 @@ impl MainView {
             );
             return;
         };
-        if x.unsigned_abs() > 100_000 || y.unsigned_abs() > 100_000 {
+        if x.unsigned_abs() > layout::POSITION_LIMIT as u32
+            || y.unsigned_abs() > layout::POSITION_LIMIT as u32
+        {
             self.notice(
                 locale
                     .label(
@@ -441,41 +387,6 @@ impl MainView {
                 cx,
             ));
 
-        if runtime.pairing.state == "requested" {
-            body = body.child(
-                surface(cx)
-                    .gap_2()
-                    .p_3()
-                    .child(localized_format!(
-                        locale,
-                        "{} 请求配对",
-                        "{} requested pairing",
-                        runtime.pairing.requester_name
-                    ))
-                    .child(
-                        div()
-                            .text_2xl()
-                            .font_semibold()
-                            .child(runtime.pairing.code.clone()),
-                    )
-                    .child(
-                        Button::new("dismiss-pairing")
-                            .small()
-                            .outline()
-                            .label(locale.label("拒绝", "Decline"))
-                            .disabled(busy)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.run(
-                                    locale.label("正在拒绝…", "Declining…"),
-                                    |app| crate::dismiss_pairing_request(app.state()),
-                                    |_, _, _| {},
-                                    cx,
-                                );
-                            })),
-                    ),
-            );
-        }
-
         if !is_controller {
             let controllers = layout
                 .paired_controllers
@@ -485,6 +396,19 @@ impl MainView {
                 .join("、");
             return body
                 .child(section_title(locale.label("控制端", "Controller")))
+                .when(runtime.pairing.state == "requested", |body| {
+                    body.child(
+                        h_flex().child(
+                            Button::new("view-pairing-code")
+                                .small()
+                                .outline()
+                                .label(locale.label("查看配对码…", "View pairing code…"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_incoming_pairing(window, cx);
+                                })),
+                        ),
+                    )
+                })
                 .child(if controllers.is_empty() {
                     empty_row(
                         IconName::Network,
@@ -582,9 +506,9 @@ impl MainView {
                                             locale.label("重新配对…", "Pair again…"),
                                         )
                                         .on_click(
-                                            move |_, _, cx| {
+                                            move |_, window, cx| {
                                                 let _ = repair_view.update(cx, |this, cx| {
-                                                    this.pair(repair_host.clone(), cx)
+                                                    this.pair(repair_host.clone(), window, cx)
                                                 });
                                             },
                                         ),
@@ -610,48 +534,8 @@ impl MainView {
 
         let mut add = v_flex()
             .gap_2()
-            .child(section_title(locale.label("添加设备", "Add devices")));
-        if let Some(host) = &self.pairing_host {
-            add = add.child(
-                surface(cx)
-                    .p_3()
-                    .gap_2()
-                    .child(localized_format!(
-                        locale,
-                        "与 {host} 配对",
-                        "Pair with {host}"
-                    ))
-                    .child(Input::new(&self.code).small())
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .flex_wrap()
-                            .child(
-                                Button::new("confirm-pair")
-                                    .small()
-                                    .info()
-                                    .label(locale.label("确认配对", "Confirm pairing"))
-                                    .disabled(busy)
-                                    .on_click(cx.listener(|this, _, _, cx| this.confirm_pair(cx))),
-                            )
-                            .child(
-                                Button::new("cancel-pair")
-                                    .small()
-                                    .ghost()
-                                    .label(locale.label("取消", "Cancel"))
-                                    .disabled(busy)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.pairing_host = None;
-                                        this.code.update(cx, |input, cx| {
-                                            input.set_value("", window, cx)
-                                        });
-                                        cx.notify();
-                                    })),
-                            ),
-                    ),
-            );
-        } else {
-            add = add.child(
+            .child(section_title(locale.label("添加设备", "Add devices")))
+            .child(
                 h_flex()
                     .gap_2()
                     .flex_wrap()
@@ -667,9 +551,9 @@ impl MainView {
                             .info()
                             .label(locale.label("按地址配对…", "Pair by address…"))
                             .disabled(busy)
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 let host = this.host.read(cx).value().trim().to_owned();
-                                this.pair(host, cx);
+                                this.pair(host, window, cx);
                             })),
                     )
                     .child(
@@ -690,7 +574,6 @@ impl MainView {
                             })),
                     ),
             );
-        }
         for peer in runtime.discovery.peers.iter().filter(|peer| {
             peer.machine_role == "client"
                 && !layout.devices.iter().any(|device| {
@@ -718,9 +601,9 @@ impl MainView {
                             locale.label("添加", "Add")
                         })
                         .disabled(busy)
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_click(cx.listener(move |this, _, window, cx| {
                             if peer.pairing_required {
-                                this.pair(host.clone(), cx);
+                                this.pair(host.clone(), window, cx);
                             } else {
                                 let peer = peer.clone();
                                 this.run(
@@ -942,6 +825,7 @@ impl MainView {
         let to_px = |length: f64| px((length * scale) as f32);
         let grid = cx.theme().border.opacity(0.65);
         let step = rem * 1.5;
+        let movable = self.snapshot.layout.machine_role == "server" && !self.is_busy();
         let mut map = div()
             .relative()
             .w(to_px(max_x - min_x))
@@ -994,6 +878,15 @@ impl MainView {
                             })
                             .accessibility_label(label.clone())
                             .tooltip(label)
+                            .when(movable, |button| {
+                                self.screen_drag_source(
+                                    button,
+                                    &screen,
+                                    size(width, height),
+                                    scale,
+                                    cx,
+                                )
+                            })
                             .child(
                                 v_flex()
                                     .min_w_0()
@@ -1021,6 +914,7 @@ impl MainView {
             );
         }
         div()
+            .id("screen-layout-map")
             .relative()
             .w_full()
             .h(height)
@@ -1032,6 +926,9 @@ impl MainView {
             .border_1()
             .border_color(cx.theme().border)
             .bg(cx.theme().muted)
+            .when(movable, |board| {
+                board.on_drop(cx.listener(Self::drop_screen))
+            })
             .child(
                 canvas(
                     |_, _, _| (),
