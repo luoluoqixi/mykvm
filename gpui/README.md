@@ -25,6 +25,17 @@ cargo bundle --release --format wxsmsi
 
 需要锁屏控制时，在受控端打开「设置 → 本机信息」并安装锁屏输入服务。服务登记当前已安装的 `mykvm-gpui.exe`，安装需要管理员权限，且程序必须位于 `Program Files` 的受保护目录中。已有旧版服务可点击「修复」切换到当前 EXE。升级或卸载 MSI 前，先在设置里卸载锁屏输入服务；升级后可重新启用。
 
+## macOS
+
+`cargo build --release` 仅生成 Unix 可执行文件。
+使用 `cargo bundle --release` 生成 .app
+
+```sh
+cargo install cargo-bundle --version 0.12.0 --locked
+cargo bundle --release
+open "target/release/bundle/dmg/MyKVM GPUI.dmg"
+```
+
 ## 同步上游
 
 构建脚本以语法树读取 `../src-tauri/src/lib.rs`，在 Cargo 输出目录生成去掉 Tauri 窗口和插件的入口。输入捕获、注入、局域网发现、QUIC、剪贴板、文件传输和配对直接编译上游 Rust 模块。适配集中在 `build.rs` 和 `src/desktop.rs`。合并上游后，在 `gpui/` 中执行 `cargo test`。如果上游修改了桌面生命周期或拖放回调，再对应调整构建适配。
