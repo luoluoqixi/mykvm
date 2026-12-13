@@ -5,6 +5,9 @@ use std::{
 };
 use syn::{parse_quote, visit_mut::VisitMut, Attribute, Item, ItemFn, Path, Stmt};
 
+#[path = "build/keyboard.rs"]
+mod keyboard;
+
 // The native entry points for these functions live in src/desktop.rs. The
 // rest of lib.rs, including the protocol and runtime tests, is compiled upstream.
 const TAURI_SHELL: &[&str] = &[
@@ -52,6 +55,7 @@ fn main() {
     let upstream = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../src-tauri");
     let source_dir = upstream.join("src");
     let output = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    keyboard::adapt(&source_dir, &output);
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         adapt_windows_helper(&upstream, &output);
     }
@@ -111,7 +115,15 @@ fn main() {
     for item in &mut file.items {
         if let Item::Mod(module) = item {
             if module.content.is_none() {
-                let absolute = source_dir.join(format!("{}.rs", module.ident));
+                let root = if matches!(
+                    module.ident.to_string().as_str(),
+                    "input" | "quic_transport"
+                ) {
+                    &output
+                } else {
+                    &source_dir
+                };
+                let absolute = root.join(format!("{}.rs", module.ident));
                 let absolute = absolute.to_str().expect("UTF-8 upstream path");
                 module.attrs.push(parse_quote!(#[path = #absolute]));
             } else if module.ident == "tests" {

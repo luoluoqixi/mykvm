@@ -1,6 +1,6 @@
 [package]
 name = "mykvm-gpui"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 default-run = "mykvm-gpui"
 publish = false
@@ -42,6 +42,7 @@ tokio = { version = "1.52", features = [
     "io-util",
     "sync",
     "time",
+    "macros",
 ] }
 
 [build-dependencies]
