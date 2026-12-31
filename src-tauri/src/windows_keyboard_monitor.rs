@@ -50,12 +50,12 @@ impl KeyboardCaptureRecovery {
 pub(crate) enum RecoveryAction {
     Wait,
     Verified,
-    RetryCrossing,
+    ManualRepair,
     AutomaticRepair,
 }
 
 impl KeyboardCaptureRecovery {
-    /// Manual retry permits a new crossing only after successful installation.
+    /// A manual repair never authorizes a crossing without callback proof.
     /// A callback arriving during the local return always wins over a retry.
     pub(crate) fn action(
         &mut self,
@@ -68,7 +68,7 @@ impl KeyboardCaptureRecovery {
             self.callbacks_resumed();
             RecoveryAction::Verified
         } else if manual {
-            RecoveryAction::RetryCrossing
+            RecoveryAction::ManualRepair
         } else if sustained && self.rebuild_due(now) {
             RecoveryAction::AutomaticRepair
         } else {
@@ -122,6 +122,26 @@ impl KeyboardEvidence {
             && self
                 .since
                 .is_some_and(|at| now.saturating_duration_since(at) >= Duration::from_millis(350))
+    }
+}
+
+/// Both callbacks observe the same timestamp, including when the main hook
+/// suppresses WM_INPUT. A release must not count as evidence of a new press.
+pub(crate) fn paired_down(main: u32, helper: u32, raw_down: u32) -> bool {
+    main != 0 && main == helper && KeyboardHookWatchdog::verified(main, raw_down)
+}
+
+#[derive(Default)]
+pub(crate) struct PairWatchdog {
+    since: Option<Instant>,
+}
+impl PairWatchdog {
+    pub(crate) fn missing(&mut self, main: u32, helper: u32, now: Instant) -> bool {
+        if main == helper {
+            self.since = None;
+            return false;
+        }
+        now.saturating_duration_since(*self.since.get_or_insert(now)) >= Duration::from_millis(100)
     }
 }
 
@@ -301,6 +321,7 @@ mod platform {
         window: HWND,
         win_ticks: std::cell::Cell<[u32; 4]>,
         presses: std::cell::Cell<u32>,
+        down_tick: std::cell::Cell<u32>,
         raw_tick: Arc<AtomicU32>,
         physical: Mutex<crate::shortcut_keys::ShortcutKeys>,
         shared_keys: Arc<Mutex<crate::shortcut_keys::ShortcutKeys>>,
@@ -362,6 +383,7 @@ mod platform {
                 window,
                 win_ticks: std::cell::Cell::default(),
                 presses: std::cell::Cell::default(),
+                down_tick: std::cell::Cell::default(),
                 raw_tick,
                 physical,
                 shared_keys,
@@ -393,6 +415,9 @@ mod platform {
                         && super::valid_raw_key(keyboard.VKey, keyboard.MakeCode)
                     {
                         self.raw_tick.store(message.time, Ordering::Relaxed);
+                        if keyboard.Flags & 1 == 0 {
+                            self.down_tick.set(message.time);
+                        }
                         if let Some(slot) = super::win_slot(keyboard.VKey, keyboard.Flags & 1 == 0)
                         {
                             let mut ticks = self.win_ticks.get();
@@ -448,6 +473,10 @@ mod platform {
             self.presses.get()
         }
 
+        pub(crate) fn down_tick(&self) -> u32 {
+            self.down_tick.get()
+        }
+
         pub(crate) fn win_ticks(&self) -> [u32; 4] {
             self.win_ticks.get()
         }
@@ -491,6 +520,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn paired_recovery_requires_a_new_matching_down_even_without_raw_input() {
+        assert!(!paired_down(0, 0, 0));
+        assert!(!paired_down(0, 123, 123));
+        assert!(!paired_down(123, 0, 123));
+        assert!(!paired_down(123, 124, 124));
+        assert!(!paired_down(123, 123, 456));
+        assert!(paired_down(456, 456, 0));
+        assert!(paired_down(456, 456, 123));
+        assert!(paired_down(200, 200, u32::MAX - 100));
+    }
+
+    #[test]
+    fn delayed_dispatch_is_not_a_dead_hook_and_idle_cannot_create_a_gap() {
+        let now = Instant::now();
+        let mut pair = PairWatchdog::default();
+        assert!(!pair.missing(0, 0, now));
+        assert!(!pair.missing(50, 100, now));
+        assert!(!pair.missing(100, 100, now + Duration::from_millis(90)));
+        assert!(!pair.missing(100, 100, now + Duration::from_secs(30)));
+        assert!(!pair.missing(200, 100, now + Duration::from_secs(31)));
+        assert!(pair.missing(300, 100, now + Duration::from_secs(32)));
+        assert!(!pair.missing(300, 300, now + Duration::from_secs(33)));
+    }
+
+    #[test]
     fn retry_requires_no_key_and_never_fabricates_a_verified_callback() {
         let mut recovery = KeyboardCaptureRecovery::default();
         let now = Instant::now();
@@ -508,7 +562,7 @@ mod tests {
         );
         assert_eq!(
             recovery.action(now, false, true, true),
-            RecoveryAction::RetryCrossing
+            RecoveryAction::ManualRepair
         );
         assert_eq!(
             recovery.action(now, true, true, true),

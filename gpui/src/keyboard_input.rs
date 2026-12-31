@@ -4,7 +4,6 @@ pub(crate) enum HookStatus {
     Waiting,
     Verified(u32),
     Recovering,
-    RetryUnverified,
     WinKeyUnverified,
     MonitorUnavailable,
     Suspended,
@@ -49,25 +48,34 @@ pub(crate) fn hook_status() -> HookStatus {
         {
             return HookStatus::Suspended;
         }
-        if !context.keyboard_monitor_ready.load(Ordering::Relaxed) {
-            return HookStatus::MonitorUnavailable;
-        }
         if context.keyboard_recovering.load(Ordering::Relaxed) {
             return HookStatus::Recovering;
         }
-        if context.keyboard_retry_unverified.load(Ordering::Relaxed) {
-            return HookStatus::RetryUnverified;
+        if !context.keyboard_monitor_ready.load(Ordering::Relaxed) {
+            return HookStatus::MonitorUnavailable;
         }
         if context.win_key_missing.load(Ordering::Relaxed) {
             return HookStatus::WinKeyUnverified;
         }
-        return if context.keyboard_hook_tick.load(Ordering::Relaxed) == 0 {
+        return if context.keyboard_down_tick.load(Ordering::Relaxed) == 0 {
             HookStatus::Waiting
         } else {
             HookStatus::Verified(context.keyboard_recoveries.load(Ordering::Relaxed))
         };
     }
     HookStatus::Inactive
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn helper_status() -> (crate::windows_keyboard_helper::Status, bool) {
+    use crate::windows_keyboard_helper::Status;
+    windows_capture_context()
+        .filter(|context| !context.capture_stop.load(Ordering::Relaxed))
+        .map(|context| (
+            context.keyboard_helper.status(),
+            context.keyboard_blocked.load(Ordering::Relaxed),
+        ))
+        .unwrap_or((Status::Off, false))
 }
 
 #[cfg(target_os = "macos")]

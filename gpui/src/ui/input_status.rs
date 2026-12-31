@@ -1,10 +1,14 @@
 use super::*;
+#[cfg(target_os = "windows")]
+use crate::windows_keyboard_helper::Status as HelperStatus;
 use crate::{input::HookStatus, quic_transport::KeyboardLink};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct LiveInput {
     remote: bool,
     hook: HookStatus,
+    #[cfg(target_os = "windows")]
+    helper: (HelperStatus, bool),
     link: Option<KeyboardLink>,
     #[cfg(target_os = "macos")]
     client_ready: Option<(bool, bool)>,
@@ -14,6 +18,8 @@ impl LiveInput {
     pub(super) const INACTIVE: Self = Self {
         remote: false,
         hook: HookStatus::Inactive,
+        #[cfg(target_os = "windows")]
+        helper: (HelperStatus::Off, false),
         link: None,
         #[cfg(target_os = "macos")]
         client_ready: None,
@@ -54,6 +60,8 @@ impl LiveInput {
                 None
             },
             hook: crate::input::hook_status(),
+            #[cfg(target_os = "windows")]
+            helper: crate::input::helper_status(),
             #[cfg(target_os = "macos")]
             client_ready: None,
         };
@@ -178,24 +186,17 @@ impl MainView {
                 ),
                 HookStatus::Waiting => (
                     Tag::secondary(),
-                    locale.label("键盘钩子 · 等待按键验证", "Keyboard hook · Awaiting input"),
+                    locale.label("主钩子 · 等待按键", "Main hook · Awaiting input"),
                 ),
                 HookStatus::Verified(_) => (
                     Tag::success(),
-                    locale.label("键盘钩子 · 回调已验证", "Keyboard hook · Verified"),
+                    locale.label("主钩子 · 已验证", "Main hook · Verified"),
                 ),
                 HookStatus::Recovering => (
                     Tag::warning(),
                     locale.label(
-                        "跨屏已暂停 · 键盘回调缺失",
-                        "Crossing paused · Keyboard callback missing",
-                    ),
-                ),
-                HookStatus::RetryUnverified => (
-                    Tag::warning(),
-                    locale.label(
-                        "可重试跨屏 · 按键可能留在本机",
-                        "Retry enabled · Keys may stay local",
+                        "跨屏暂停 · 请在本机轻按 Shift 验证",
+                        "Paused · Tap Shift locally to verify",
                     ),
                 ),
                 HookStatus::WinKeyUnverified => (
@@ -226,13 +227,55 @@ impl MainView {
             };
             row = row.child(tag.small().child(text));
             #[cfg(target_os = "windows")]
+            {
+                let (helper, blocked) = self.input_status.helper;
+                let (tag, label) = match helper {
+                    HelperStatus::Off => (
+                        Tag::secondary(),
+                        locale.label("辅助进程未启动", "Helper off"),
+                    ),
+                    HelperStatus::Starting => (
+                        Tag::secondary(),
+                        locale.label("辅助进程启动中", "Helper starting"),
+                    ),
+                    HelperStatus::Failed => (
+                        Tag::warning(),
+                        locale.label("辅助进程异常 · 自动重试中", "Helper failed · Retrying"),
+                    ),
+                    HelperStatus::Restarting => (
+                        Tag::warning(),
+                        locale.label("辅助钩子重装中", "Reinstalling helper hook"),
+                    ),
+                    HelperStatus::Waiting => (
+                        Tag::secondary(),
+                        locale.label("辅助钩子 · 等待按键", "Helper hook · Awaiting input"),
+                    ),
+                    HelperStatus::Verified => (
+                        Tag::success(),
+                        locale.label("辅助钩子 · 已验证", "Helper hook · Verified"),
+                    ),
+                };
+                row = row.child(tag.small().child(label));
+                if keyboard == Route::Remote {
+                    row = row.child(if blocked {
+                        Tag::success()
+                            .small()
+                            .child(locale.label("本机已执行拦截", "Local block issued"))
+                    } else {
+                        Tag::secondary()
+                            .small()
+                            .child(locale.label("等待拦截按键", "Awaiting first key"))
+                    });
+                }
+            }
+            #[cfg(target_os = "windows")]
             if self.input_status.hook == HookStatus::Recovering {
                 row = row.child(
                     Button::new("retry-keyboard-capture")
                         .small()
                         .outline()
                         .icon(IconName::RefreshCw)
-                        .label(locale.label("重试跨屏", "Retry crossing"))
+                        .label(locale.label("重装钩子", "Reinstall hooks"))
                         .on_click(cx.listener(|_, _, _, _| crate::input::request_keyboard_retry())),
                 );
             }
@@ -265,8 +308,6 @@ mod tests {
         assert_eq!(Route::controller(true, "ready", status), Route::Remote);
         status.hook = HookStatus::Recovering;
         assert_eq!(Route::controller(true, "ready", status), Route::Local);
-        status.hook = HookStatus::RetryUnverified;
-        assert_eq!(Route::controller(true, "ready", status), Route::Remote);
         status.hook = HookStatus::WinKeyUnverified;
         assert_eq!(Route::controller(true, "ready", status), Route::Remote);
         status.hook = HookStatus::Verified(1);

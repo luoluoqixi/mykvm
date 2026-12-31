@@ -60,6 +60,8 @@ mod windows_mouse_motion;
 #[cfg(target_os = "windows")]
 mod windows_keyboard_capture;
 #[cfg(target_os = "windows")]
+mod windows_keyboard_helper;
+#[cfg(target_os = "windows")]
 mod windows_cursor_guard;
 #[cfg(any(target_os = "windows", test))]
 mod local_capture_session;
@@ -3085,6 +3087,10 @@ fn is_portable_mode() -> Result<bool, String> {
 }
 
 pub fn handle_process_control_args() -> bool {
+    #[cfg(target_os = "windows")]
+    if windows_keyboard_helper::dispatch() {
+        return true;
+    }
     let args = env::args().collect::<Vec<_>>();
     if args.iter().any(|arg| arg == QUIT_EXISTING_ARG) {
         request_existing_instance_quit();
