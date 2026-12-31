@@ -1,3 +1,62 @@
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HookStatus {
+    Inactive,
+    Waiting,
+    Verified(u32),
+    Recovering,
+    MonitorUnavailable,
+    Suspended,
+}
+
+pub(crate) fn remote_keyboard_link() -> Option<quic_transport::KeyboardLink> {
+    #[cfg(target_os = "windows")]
+    if let Some(context) = windows_capture_context() {
+        let active = context.active.try_lock().ok()?;
+        let target = &active.as_ref()?.target;
+        return context
+            .quic_transport
+            .keyboard_link(&target.target_addr, &target.transport_public_key);
+    }
+    None
+}
+
+pub(crate) fn hook_status() -> HookStatus {
+    #[cfg(target_os = "windows")]
+    if let Some(context) = windows_capture_context() {
+        if context.capture_stop.load(Ordering::Relaxed) {
+            return HookStatus::Inactive;
+        }
+        if context.keyboard_recovering.load(Ordering::Relaxed) {
+            return HookStatus::Recovering;
+        }
+        if context.local_capture_hold.load(Ordering::Relaxed)
+            || crate::input_guard::screenshot_is_active(&context.input_guard)
+            || crate::input_guard::suspend_for_session(
+                &context.input_guard,
+                context.remote_active.load(Ordering::Relaxed),
+            )
+            || !cached_windows_input_desktop_is_default()
+        {
+            return HookStatus::Suspended;
+        }
+        if !context.keyboard_monitor_ready.load(Ordering::Relaxed) {
+            return HookStatus::MonitorUnavailable;
+        }
+        return if context.keyboard_hook_tick.load(Ordering::Relaxed) == 0 {
+            HookStatus::Waiting
+        } else {
+            HookStatus::Verified(context.keyboard_recoveries.load(Ordering::Relaxed))
+        };
+    }
+    HookStatus::Inactive
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn client_input_status() -> (bool, bool) {
+    let mouse = macos_accessibility_trusted(false);
+    (mouse, mouse && !macos_secure_input_enabled())
+}
+
 // Keyboard held state belongs to its reliable stream. Mouse snapshots must
 // never release a modifier whose key-up is still being retransmitted.
 #[derive(Default)]

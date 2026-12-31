@@ -8,7 +8,26 @@ const KEYBOARD_PULSE: Duration = Duration::from_millis(250);
 const KEYBOARD_MAX_FRAME: usize = 16 * 1024;
 type KeyboardSenders = Arc<Mutex<HashMap<(String, String), KeyboardQueue>>>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeyboardLink {
+    Idle,
+    Connecting,
+    Acknowledged,
+    Delayed,
+    Legacy,
+    Disconnected,
+}
+
+type LinkState = Arc<Mutex<(KeyboardLink, Instant)>>;
+
+fn report_link(link: &LinkState, status: KeyboardLink) {
+    if let Ok(mut state) = link.lock() {
+        *state = (status, Instant::now());
+    }
+}
+
 struct KeyboardQueue {
+    link: LinkState,
     connection: quinn::Connection,
     sender: tokio_mpsc::Sender<QueuedKey>,
 }
@@ -18,6 +37,26 @@ struct QueuedKey {
 }
 
 impl TransportHandle {
+    pub(crate) fn keyboard_link(&self, addr: &str, public_key: &str) -> Option<KeyboardLink> {
+        let queues = self.keyboards.try_lock().ok()?;
+        let Some((_, queue)) = queues
+            .iter()
+            .find(|((a, k), _)| a == addr && k == public_key)
+        else {
+            return Some(KeyboardLink::Idle);
+        };
+        if queue.sender.is_closed() {
+            return Some(KeyboardLink::Disconnected);
+        }
+        let (state, updated) = *queue.link.try_lock().ok()?;
+        if matches!(state, KeyboardLink::Acknowledged | KeyboardLink::Connecting)
+            && updated.elapsed() > KEYBOARD_PULSE * 3
+        {
+            return Some(KeyboardLink::Delayed);
+        }
+        Some(state)
+    }
+
     /// The native hook only queues. DNS, handshakes, writes and acknowledgments
     /// run on the transport runtime, preserving the caller's event order.
     pub fn send_keyboard(&self, peer: PeerEndpoint, payload: Vec<u8>) -> Result<bool, String> {
@@ -50,12 +89,15 @@ impl TransportHandle {
         let key = (peer.addr.clone(), peer.public_key.clone());
         let entry = queues.entry(key).or_insert_with(|| {
             let (sender, queue) = tokio_mpsc::channel(KEYBOARD_QUEUE);
+            let link = Arc::new(Mutex::new((KeyboardLink::Connecting, Instant::now())));
             let _ = self.commands.send(TransportCommand::StartKeyboard {
+                link: Arc::clone(&link),
                 connection: connection.clone(),
                 peer,
                 queue,
             });
             KeyboardQueue {
+                link,
                 connection: connection.clone(),
                 sender,
             }
@@ -84,6 +126,7 @@ async fn run_keyboard_sender(
     peer: PeerEndpoint,
     mut queue: tokio_mpsc::Receiver<QueuedKey>,
     health: HealthMap,
+    link: LinkState,
 ) {
     let result = async {
         // A finished probe also works with old clipboard stream receivers.
@@ -101,6 +144,7 @@ async fn run_keyboard_sender(
             }
         }).await.map_err(|_| "keyboard capability timed out".to_string())??;
         if !supported {
+            report_link(&link, KeyboardLink::Legacy);
             log::warn!("peer {} uses legacy keyboard datagrams; upgrade both endpoints for reliable keyboard input", peer.addr);
             while let Some(key) = queue.recv().await {
                 if key.queued_at.elapsed() > KEYBOARD_DEADLINE { return Err("legacy keyboard queue expired".into()); }
@@ -131,6 +175,7 @@ async fn run_keyboard_sender(
                         let sequence = u64::from_be_bytes(ack);
                         if sequence != acknowledged + 1 || sequence > sent { return Err("invalid keyboard acknowledgment".into()); }
                         acknowledged = sequence;
+                        report_link(&link, KeyboardLink::Acknowledged);
                         pending.pop_front();
                         ack_offset = 0;
                     }
@@ -154,6 +199,7 @@ async fn run_keyboard_sender(
         Ok(())
     }.await;
     if let Err(error) = result {
+        report_link(&link, KeyboardLink::Disconnected);
         record_peer_failure(&health, &peer.addr, &error);
         // Reset the entire input session. This wakes the receiver immediately
         // to release held keys and discards this queue without replay.
@@ -493,8 +539,23 @@ mod reliable_keyboard_transport_tests {
         for payload in [b"down".to_vec(), b"up".to_vec()] {
             assert!(sender.send_keyboard(peer.clone(), payload).unwrap());
         }
-        assert!(sender.send_datagram(peer, b"mouse".to_vec()).unwrap());
+        assert!(sender
+            .send_datagram(peer.clone(), b"mouse".to_vec())
+            .unwrap());
         assert_eq!(collect_keys(&rx, 2), [b"down".to_vec(), b"up".to_vec()]);
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while sender.keyboard_link(&peer.addr, &peer.public_key) != Some(KeyboardLink::Acknowledged)
+        {
+            assert!(
+                Instant::now() < deadline,
+                "keyboard link did not report an acknowledgment"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            sender.keyboard_link(&peer.addr, "a different peer"),
+            Some(KeyboardLink::Idle)
+        );
         let until = Instant::now() + Duration::from_millis(500);
         while !mouse_received.load(Ordering::Relaxed) && Instant::now() < until {
             thread::sleep(Duration::from_millis(5));
@@ -559,11 +620,13 @@ mod reliable_keyboard_transport_tests {
                 .await
                 .unwrap();
                 let health = Arc::new(Mutex::new(HashMap::new()));
+                let link = Arc::new(Mutex::new((KeyboardLink::Connecting, Instant::now())));
                 let worker = tokio::spawn(run_keyboard_sender(
                     connection,
                     peer.clone(),
                     queue,
                     health.clone(),
+                    link.clone(),
                 ));
                 let (mut send, mut recv) = incoming.accept_bi().await.unwrap();
                 assert_eq!(recv.read_to_end(32).await.unwrap(), KEYBOARD_MAGIC);
@@ -578,6 +641,7 @@ mod reliable_keyboard_transport_tests {
                     drop(tx);
                     worker.await.unwrap();
                     assert!(health.lock().unwrap().is_empty());
+                    assert_eq!(link.lock().unwrap().0, KeyboardLink::Legacy);
                 } else {
                     // A silent peer must fail the reliable session, without
                     // emitting the queued event as an unreliable datagram.
@@ -587,6 +651,7 @@ mod reliable_keyboard_transport_tests {
                         .unwrap();
                     assert!(incoming.read_datagram().await.is_err());
                     assert!(health.lock().unwrap().contains_key(&peer.addr));
+                    assert_eq!(link.lock().unwrap().0, KeyboardLink::Disconnected);
                 }
                 client.close(0_u32.into(), b"test complete");
                 server.close(0_u32.into(), b"test complete");

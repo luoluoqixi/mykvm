@@ -52,7 +52,7 @@ impl KeyboardHookWatchdog {
         self.last_raw_tick = raw_tick;
         // WM_INPUT's posted time precedes the matching hook's receipt time.
         // Allow a small timing margin and service the queue before observing.
-        if raw_tick == 0 || (hook_tick != 0 && raw_tick.wrapping_sub(hook_tick) as i32 <= 100) {
+        if raw_tick == 0 || (hook_tick != 0 && raw_tick.wrapping_sub(hook_tick) as i32 <= 32) {
             self.missing_since = None;
             return false;
         }
@@ -62,7 +62,7 @@ impl KeyboardHookWatchdog {
         // One missed key is enough evidence. Unlike GetLastInputInfo, this is
         // keyboard-specific, so idle after that key must not erase the evidence.
         self.missing_since
-            .is_some_and(|since| now.saturating_duration_since(since) >= Duration::from_millis(250))
+            .is_some_and(|since| now.saturating_duration_since(since) >= Duration::from_millis(100))
     }
 }
 
@@ -180,8 +180,8 @@ mod platform {
                     && read != u32::MAX
                     && input.header.dwType == RIM_TYPEKEYBOARD
                 {
-                    self.raw_tick.store(message.time, Ordering::Relaxed);
                     if !input.header.hDevice.is_null() {
+                        self.raw_tick.store(message.time, Ordering::Relaxed);
                         let keyboard = unsafe { input.data.keyboard };
                         let key = match keyboard.VKey {
                             0x10 => {
@@ -291,10 +291,20 @@ mod tests {
         let mut watchdog = KeyboardHookWatchdog::default();
         assert!(!watchdog.observe(10_000, 10_000, now));
         assert!(!watchdog.observe(10_000, 90_000, now + Duration::from_secs(80)));
-        assert!(!watchdog.observe(10_000, 90_000, now + Duration::from_millis(80_249)));
-        assert!(watchdog.observe(10_000, 90_000, now + Duration::from_millis(80_250)));
+        assert!(!watchdog.observe(10_000, 90_000, now + Duration::from_millis(80_099)));
+        assert!(watchdog.observe(10_000, 90_000, now + Duration::from_millis(80_100)));
         // A mouse callback changes neither keyboard timestamp nor the result.
         assert!(watchdog.observe(10_000, 90_000, now + Duration::from_secs(81)));
+    }
+
+    #[test]
+    fn small_clock_skew_and_idle_do_not_trigger_recovery() {
+        let now = Instant::now();
+        let mut watchdog = KeyboardHookWatchdog::default();
+        assert!(!watchdog.observe(10_000, 10_032, now));
+        assert!(!watchdog.observe(10_000, 10_032, now + Duration::from_secs(10)));
+        assert!(!watchdog.observe(10_000, 10_033, now + Duration::from_secs(11)));
+        assert!(watchdog.observe(10_000, 10_033, now + Duration::from_millis(11_100)));
     }
 
     #[test]

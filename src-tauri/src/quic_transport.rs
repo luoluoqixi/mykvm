@@ -737,7 +737,23 @@ fn spawn_datagram_reader(
                 // Native input injection can block on the desktop or main queue.
                 // Keep per-connection ordering without occupying a QUIC worker.
                 Ok(payload) => {
-                    tokio::task::block_in_place(|| on_datagram(payload.to_vec(), remote))
+                    tokio::task::block_in_place(|| {
+                        let deliver = |payload: &[u8]| {
+                            on_datagram(payload.to_vec(), remote);
+                        };
+                        #[cfg(any(target_os = "macos", test))]
+                        crate::input::drain_mouse_batch(payload, || {
+                            use std::{future::Future, task::{Context, Poll, Waker}};
+                            // Poll once. Never wait to fill a batch or start a second reader.
+                            let mut read = std::pin::pin!(connection.read_datagram());
+                            match read.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+                                Poll::Ready(Ok(next)) => Some(next),
+                                _ => None,
+                            }
+                        }, deliver);
+                        #[cfg(not(any(target_os = "macos", test)))]
+                        deliver(&payload);
+                    })
                 }
                 Err(error) => {
                     log::debug!("QUIC datagram reader stopped for {remote}: {error}");

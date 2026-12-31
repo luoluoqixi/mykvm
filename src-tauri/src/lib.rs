@@ -35,6 +35,7 @@ mod drag_buffer;
 pub mod headless_client;
 mod input;
 mod input_guard;
+mod mouse_metrics;
 #[cfg(any(target_os = "windows", test))]
 mod native_drag;
 mod performance;

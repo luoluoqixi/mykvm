@@ -26,6 +26,8 @@ pub(super) struct SettingsState {
     startup: Result<bool, String>,
     performance: Option<Performance>,
     input_rate: Option<f64>,
+    mouse_sample: crate::mouse_metrics::Sample,
+    sample_ms: Option<u64>,
 }
 
 impl SettingsState {
@@ -68,6 +70,8 @@ impl SettingsState {
             },
             performance: None,
             input_rate: None,
+            mouse_sample: Default::default(),
+            sample_ms: None,
         }
     }
 
@@ -94,16 +98,24 @@ impl SettingsState {
     }
 
     pub(super) fn record_performance(&mut self, sample: Option<Performance>) {
-        self.input_rate =
-            self.performance
-                .as_ref()
-                .zip(sample.as_ref())
-                .and_then(|(previous, current)| {
-                    let elapsed = current.timestamp_ms.checked_sub(previous.timestamp_ms)?;
-                    let events = current.input_events.checked_sub(previous.input_events)?;
-                    (elapsed > 0).then(|| events as f64 * 1000. / elapsed as f64)
-                });
+        self.mouse_sample = crate::mouse_metrics::sample(sample.is_some());
+        let previous = self.performance.as_ref().zip(sample.as_ref());
+        self.sample_ms = previous
+            .and_then(|(old, new)| new.timestamp_ms.checked_sub(old.timestamp_ms))
+            .filter(|ms| *ms > 0);
+        self.input_rate = previous.and_then(|(old, new)| {
+            Some(
+                new.input_events.checked_sub(old.input_events)? as f64 * 1000.
+                    / self.sample_ms? as f64,
+            )
+        });
         self.performance = sample;
+    }
+}
+
+impl Drop for SettingsState {
+    fn drop(&mut self) {
+        crate::mouse_metrics::sample(false);
     }
 }
 
@@ -801,6 +813,57 @@ impl MainView {
                         sample.clipboard_packets.to_string(),
                         cx,
                     ));
+                if let Some(ms) = self.settings.sample_ms {
+                    let mouse = &self.settings.mouse_sample;
+                    let rate = |count: u64| format!("{:.1}/s", count as f64 * 1000. / ms as f64);
+                    let duration = |us: u64| format!("{:.2} ms", us as f64 / 1000.);
+                    if self.snapshot.layout.machine_role == "server" {
+                        rows = rows
+                            .child(info_row(
+                                locale.label("鼠标坐标入队", "Mouse moves queued"),
+                                rate(mouse.sent),
+                                cx,
+                            ))
+                            .child(info_row(
+                                locale.label(
+                                    "最大入队间隔（含停顿）",
+                                    "Max queue gap (includes idle)",
+                                ),
+                                duration(mouse.send_gap_us),
+                                cx,
+                            ));
+                    } else {
+                        rows = rows
+                            .child(info_row(
+                                locale.label("鼠标坐标接收（合并后）", "Mouse moves after merging"),
+                                rate(mouse.received),
+                                cx,
+                            ))
+                            .child(info_row(
+                                locale.label("合并的移动", "Moves merged"),
+                                rate(mouse.merged),
+                                cx,
+                            ))
+                            .child(info_row(
+                                locale.label(
+                                    "最大接收间隔（含停顿）",
+                                    "Max receive gap (includes idle)",
+                                ),
+                                duration(mouse.receive_gap_us),
+                                cx,
+                            ))
+                            .child(info_row(
+                                locale.label("鼠标移动派发", "Moves dispatched"),
+                                rate(mouse.dispatched),
+                                cx,
+                            ))
+                            .child(info_row(
+                                locale.label("最长派发耗时", "Max dispatch time"),
+                                duration(mouse.max_dispatch_us),
+                                cx,
+                            ));
+                    }
+                }
             } else {
                 rows = rows.child(
                     muted(locale.label("正在等待采样…", "Waiting for a sample…"), cx)

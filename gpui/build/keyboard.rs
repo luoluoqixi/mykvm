@@ -42,10 +42,11 @@ pub fn adapt(upstream: &Path, output: &Path) {
                 "connections,\n    })",
                 "connections,\n        keyboards: Arc::new(Mutex::new(HashMap::new())),\n    })",
             );
-            replace(&mut source, "enum TransportCommand {", "enum TransportCommand {\n    StartKeyboard { connection: quinn::Connection, peer: PeerEndpoint, queue: tokio_mpsc::Receiver<QueuedKey> },");
-            replace(&mut source, "match command {\n            TransportCommand::SendDatagram", "match command {\n            TransportCommand::StartKeyboard { connection, peer, queue } => {\n                let health = Arc::clone(&health);\n                tokio::spawn(run_keyboard_sender(connection, peer, queue, health));\n            }\n            TransportCommand::SendDatagram");
+            replace(&mut source, "enum TransportCommand {", "enum TransportCommand {\n    StartKeyboard { connection: quinn::Connection, peer: PeerEndpoint, queue: tokio_mpsc::Receiver<QueuedKey>, link: LinkState },");
+            replace(&mut source, "match command {\n            TransportCommand::SendDatagram", "match command {\n            TransportCommand::StartKeyboard { connection, peer, queue, link } => {\n                let health = Arc::clone(&health);\n                tokio::spawn(run_keyboard_sender(connection, peer, queue, health, link));\n            }\n            TransportCommand::SendDatagram");
             replace(&mut source, "spawn_datagram_reader(connection.clone(), remote, on_datagram);\n                        if let Some(on_stream) = on_stream {\n                            spawn_stream_reader(connection, remote, on_stream, stream_slots);\n                        }", "spawn_datagram_reader(connection.clone(), remote, Arc::clone(&on_datagram));\n                        spawn_stream_reader(connection, remote, on_stream, on_datagram, stream_slots);");
-            replace(&mut source, "Ok(payload) => {\n                    tokio::task::block_in_place", "Ok(payload) if payload.starts_with(KEYBOARD_LOCAL_PREFIX) => continue,\n                Ok(payload) => {\n                    tokio::task::block_in_place");
+            // Filter every datagram, including lookahead from a queued mouse batch.
+            replace(&mut source, "on_datagram(payload.to_vec(), remote);", "if !payload.starts_with(KEYBOARD_LOCAL_PREFIX) { on_datagram(payload.to_vec(), remote); }");
         }
         let mut file = syn::parse_file(&source).expect("parse keyboard adaptation");
         if name == "quic_transport" {

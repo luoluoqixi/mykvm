@@ -288,6 +288,8 @@ struct ActiveTarget {
     // local to `current_screen`.
     current_screen: Screen,
     current_screen_id: String,
+    // Shared with snapshots used for forced positions before clicks and scrolls.
+    last_sent_pixel: Arc<std::sync::atomic::AtomicI64>,
     x: f64,
     y: f64,
 }
@@ -547,6 +549,10 @@ impl SenderHeld {
     fn due(&self, now: Instant) -> bool {
         self.last_attached
             .is_none_or(|last| now.saturating_duration_since(last) >= HELD_REFRESH)
+    }
+
+    fn heartbeat_due(&self, now: Instant) -> bool {
+        !self.held.is_empty() && self.due(now)
     }
 
     fn release_buttons(&mut self) {
@@ -1005,6 +1011,7 @@ fn request_screen_switch_from_point(
         target: target.clone(),
         return_point: current_point,
         current_screen,
+        last_sent_pixel: new_sent_pixel(),
         current_screen_id: target.screen_id.clone(),
         x: remote_x,
         y: remote_y,
@@ -1606,6 +1613,9 @@ fn start_platform_capture(
             remote_button_mask: AtomicU64::new(0),
             move_pending: AtomicBool::new(false),
             pressed_keys: Mutex::new(Vec::new()),
+            keyboard_recovering: AtomicBool::new(false),
+            keyboard_recoveries: std::sync::atomic::AtomicU32::new(0),
+            keyboard_monitor_ready: AtomicBool::new(false),
             keyboard_hook_tick: std::sync::atomic::AtomicU32::new(0),
             keyboard_thread_id: idle_capture.as_ref().map(|capture| capture.owner())
                 .unwrap_or_else(|| Arc::new(std::sync::atomic::AtomicU32::new(0))),
@@ -1644,9 +1654,16 @@ fn start_platform_capture(
             return;
         }
 
+        let mut keyboard_on_owner_thread = false;
         let initial_keyboard = if let Some(capture) = idle_capture {
             capture.resume_capture(); Ok(capture)
-        } else { start_windows_keyboard_capture(&context, false) };
+        } else {
+            start_windows_keyboard_capture(&context, false).or_else(|error| {
+                log::warn!("{error}; retrying keyboard capture on the mouse thread");
+                keyboard_on_owner_thread = true;
+                start_windows_keyboard_capture(&context, true)
+            })
+        };
         let mut keyboard_capture = match initial_keyboard {
             Ok(capture) => Some(capture),
             Err(error) => {
@@ -1659,7 +1676,6 @@ fn start_platform_capture(
             }
         };
 
-        let _ = ready_tx.send(Ok(()));
         let mut message = MSG::default();
         let mut last_desktop_check = Instant::now() - Duration::from_millis(200);
         let mut last_target_refresh = Instant::now() - INPUT_TARGETS_TTL;
@@ -1670,8 +1686,9 @@ fn start_platform_capture(
         let mut keyboard_monitor = crate::windows_keyboard_monitor::KeyboardMonitor::new(Arc::clone(&context.raw_keyboard_tick), Arc::clone(&context.shortcut_keys));
         let mut last_keyboard_reinstall: Option<Instant> = None;
         let mut keyboard_recovery = crate::windows_keyboard_monitor::KeyboardCaptureRecovery::default();
-        let mut keyboard_on_owner_thread = false;
-        let mut previously_remote = false;
+        let mut last_monitor_attempt = Instant::now();
+        context.keyboard_monitor_ready.store(keyboard_monitor.is_some(), Ordering::Relaxed);
+        let _ = ready_tx.send(Ok(()));
         let mut last_cursor_reassert = Instant::now() - Duration::from_millis(200);
         let mut capture_suspended = false;
         let mut last_capture_resume = Instant::now() - Duration::from_secs(1);
@@ -1750,6 +1767,8 @@ fn start_platform_capture(
                     hook_watchdog = WindowsHookWatchdog::default();
                     LAST_HOOK_EVENT_TICK.store(0, Ordering::Relaxed);
                     keyboard_monitor = crate::windows_keyboard_monitor::KeyboardMonitor::new(Arc::clone(&context.raw_keyboard_tick), Arc::clone(&context.shortcut_keys));
+                    context.keyboard_monitor_ready.store(keyboard_monitor.is_some(), Ordering::Relaxed);
+                    last_monitor_attempt = Instant::now();
                     keyboard_watchdog.reset(0);
                     WINDOWS_LOCAL_LEFT_DOWN.store(windows_left_button_down(), Ordering::Relaxed);
                     if let Ok(mut point) = context.last_point.lock() { *point = None; }
@@ -1757,9 +1776,19 @@ fn start_platform_capture(
             }
             if capture_suspended {
                 if let Ok(mut request) = context.switch_request.lock() { *request = None; }
-                previously_remote = false;
+                context.keyboard_monitor_ready.store(false, Ordering::Relaxed);
                 unsafe { let _ = MsgWaitForMultipleObjects(0, std::ptr::null(), 0, 100, QS_ALLINPUT); }
                 continue;
+            }
+            if keyboard_monitor.is_none() && last_monitor_attempt.elapsed() >= Duration::from_secs(2) {
+                last_monitor_attempt = Instant::now();
+                keyboard_monitor = crate::windows_keyboard_monitor::KeyboardMonitor::new(Arc::clone(&context.raw_keyboard_tick), Arc::clone(&context.shortcut_keys));
+                context.keyboard_monitor_ready.store(keyboard_monitor.is_some(), Ordering::Relaxed);
+                keyboard_watchdog.reset(0);
+            }
+            if context.keyboard_recovering.load(Ordering::Relaxed) {
+                local_capture = None;
+                context.local_capture_hold.store(false, Ordering::Relaxed);
             }
             if local_capture.as_mut().is_some_and(|(_, session)| session.ready_to_restore(screenshot_active, Instant::now())) {
                 if let Some((mut active, session)) = local_capture.take() {
@@ -1783,21 +1812,19 @@ fn start_platform_capture(
             }
             let keyboard_tick = context.keyboard_hook_tick.load(Ordering::Relaxed);
             let raw_tick = context.raw_keyboard_tick.load(Ordering::Relaxed);
-            if keyboard_recovery.callbacks_resumed(keyboard_tick) {
+            if keyboard_tick != 0 && context.keyboard_recovering.swap(false, Ordering::Relaxed) {
+                keyboard_recovery.callbacks_resumed(keyboard_tick);
+                context.keyboard_recoveries.fetch_add(1, Ordering::Relaxed);
                 log::info!("keyboard callbacks resumed on thread {}", context.keyboard_thread_id.load(Ordering::Relaxed));
             }
-            let remote = context.remote_active.load(Ordering::Relaxed);
-            // Keep the proven local keyboard hook when crossing. Rebuilding it
-            // on every mouse entry discarded a working queue before any key.
-            let entering_remote = remote && !previously_remote;
-            previously_remote = remote;
-            if entering_remote { keyboard_watchdog.reset(raw_tick); }
+            // Keep evidence across an edge crossing, including a missed first key.
             if !cached_windows_input_desktop_is_default() {
                 keyboard_watchdog.reset(raw_tick);
             } else if keyboard_watchdog.observe(keyboard_tick, raw_tick, Instant::now())
-                && last_keyboard_reinstall.is_none_or(|at| at.elapsed() >= Duration::from_secs(1))
+                && last_keyboard_reinstall.is_none_or(|at| at.elapsed() >= Duration::from_millis(250))
             {
                 last_keyboard_reinstall = Some(Instant::now());
+                begin_windows_keyboard_recovery(&context);
                 if let Some(monitor) = &keyboard_monitor { monitor.reconcile_physical_keys(); }
                 keyboard_on_owner_thread |= keyboard_recovery.next_rebuild_on_owner_thread();
                 log::warn!("keyboard input arrived without a keyboard callback; rebuilding capture (owner_thread={keyboard_on_owner_thread}, keyboard_tick={keyboard_tick}, raw_keyboard_tick={raw_tick})");
@@ -1812,10 +1839,6 @@ fn start_platform_capture(
                     crate::input_guard::set_capture_available(&context.input_guard, false);
                     capture_suspended = true;
                     continue;
-                }
-                if let Some(active) = remote_target_for_input(&context.active, &context.remote_active) {
-                    release_forwarded_keys_windows(&context, &active.target);
-                    log::info!("keyboard hook installed on thread {}; awaiting real callbacks for {}", context.keyboard_thread_id.load(Ordering::Relaxed), active.target.device_id);
                 }
                 keyboard_recovery.await_callbacks();
                 keyboard_watchdog.reset(raw_tick);
@@ -1832,6 +1855,7 @@ fn start_platform_capture(
                     && windows_hooks_look_removed(&mut hook_watchdog)
                 {
                     last_hook_reinstall = Some(Instant::now());
+                    begin_windows_keyboard_recovery(&context);
                     log::warn!(
                         "Windows input kept arriving without hook callbacks for two seconds; \
                          reinstalling MyKVM's input hooks (hook_tick={}, input_tick={})",
@@ -1860,31 +1884,8 @@ fn start_platform_capture(
                         crate::input_guard::set_capture_available(&context.input_guard, false);
                         capture_suspended = true;
                         continue;
-                    } else if let Some(target) = context
-                        .active
-                        .lock()
-                        .ok()
-                        .and_then(|active| active.as_ref().map(|active| active.target.clone()))
-                    {
-                        // A repaired hook does not change which screen is being
-                        // controlled. Only release inputs whose up may have been
-                        // missed while the hooks were unavailable.
-                        release_forwarded_keys_windows(&context, &target);
-                        release_remote_buttons(
-                            &context.quic_transport,
-                            &target,
-                            &context.remote_button_mask,
-                            &context.layout_state,
-                            &context.input_events,
-                        );
-                        // Motion while a hook was gone may have moved the local
-                        // cursor. Do not read that reposition as a remote delta.
-                        context.just_crossed.store(true, Ordering::Relaxed);
-                        if let Some(anchor) = context.anchor.lock().ok().and_then(|anchor| *anchor) {
-                            set_windows_cursor(anchor.0.round() as i32, anchor.1.round() as i32);
-                        }
-                        log::info!("Windows input hooks restored; keeping control of {}", target.device_id);
                     }
+                    keyboard_recovery.await_callbacks();
                     // Wait for a fresh hook event before judging again.
                     LAST_HOOK_EVENT_TICK.store(0, Ordering::Relaxed);
                     hook_watchdog = WindowsHookWatchdog::default();
@@ -1935,8 +1936,10 @@ fn start_platform_capture(
             // timeBeginPeriod call, batching a 1000Hz mouse into ~64Hz bursts.
             // Slow queue servicing is also what makes Windows silently drop
             // low-level hooks.
+            // A final paced-out position should not wait out a full idle poll.
+            let wait_ms = if context.move_pending.load(Ordering::Relaxed) { 1 } else { 20 };
             unsafe {
-                let _ = MsgWaitForMultipleObjects(0, std::ptr::null(), 0, 20, QS_ALLINPUT);
+                let _ = MsgWaitForMultipleObjects(0, std::ptr::null(), 0, wait_ms, QS_ALLINPUT);
             }
         }
 
@@ -2306,7 +2309,7 @@ fn send_packet_with_cursor_state(
         protocol: INPUT_PROTOCOL,
         target_device_id: &target.device_id,
         origin_device_id: if include_credentials {
-            &packet_context.origin_device_id
+            packet_context.origin_device_id
         } else {
             ""
         },
@@ -2318,12 +2321,12 @@ fn send_packet_with_cursor_state(
         },
         origin_protocol_version: quic_transport::PROTOCOL_VERSION,
         cluster_id: if include_credentials {
-            &packet_context.cluster_id
+            packet_context.cluster_id
         } else {
             ""
         },
         pair_secret: if include_credentials {
-            &packet_context.pair_secret
+            packet_context.pair_secret
         } else {
             ""
         },
@@ -2344,13 +2347,12 @@ fn send_packet_with_cursor_state(
         }
     };
 
-    let peer_addr = peer.addr.clone();
     let result = quic_transport.send_datagram(peer, payload);
     if !matches!(result, Ok(true)) {
         // The next attempt must carry credentials if this one only warmed the
         // connection; otherwise a restarted peer rejects input for two seconds.
         if let Ok(mut tracker) = input_full_cred_tracker().lock() {
-            tracker.remove(&peer_addr);
+            tracker.remove(&target.target_addr);
         }
     }
     match result {
@@ -2427,15 +2429,15 @@ pub fn send_secure_attention_control(
         })
 }
 
-struct InputPacketContext {
-    origin_device_id: String,
-    cluster_id: String,
-    pair_secret: String,
+struct InputPacketContext<'a> {
+    origin_device_id: &'a str,
+    cluster_id: &'a str,
+    pair_secret: &'a str,
     peer: Option<quic_transport::PeerEndpoint>,
     event: InputEvent,
 }
 
-fn input_packet_context(target: &InputTarget, event: InputEvent) -> InputPacketContext {
+fn input_packet_context(target: &InputTarget, event: InputEvent) -> InputPacketContext<'_> {
     // Every event uses the context cached on the target at build time (at most
     // INPUT_TARGETS_TTL stale): no layout lock, no origin re-derivation. Keys
     // used to consult the live layout for the modifier remap and fell back to
@@ -2444,9 +2446,9 @@ fn input_packet_context(target: &InputTarget, event: InputEvent) -> InputPacketC
     // while the device briefly read offline between a disk merge and presence
     // sync. The remap now travels with the target.
     InputPacketContext {
-        origin_device_id: target.origin_device_id.clone(),
-        cluster_id: target.cluster_id.clone(),
-        pair_secret: target.pair_secret.clone(),
+        origin_device_id: &target.origin_device_id,
+        cluster_id: &target.cluster_id,
+        pair_secret: &target.pair_secret,
         peer: Some(quic_transport::PeerEndpoint {
             addr: target.target_addr.clone(),
             public_key: target.transport_public_key.clone(),
@@ -2654,7 +2656,11 @@ pub(crate) fn handle_input_datagram_with_sink(
         #[cfg(target_os = "macos")]
         let heartbeat_repeat = heartbeat_repeat
             && !MACOS_CLIENT_CURSOR_HIDDEN.lock().map(|hidden| *hidden).unwrap_or(false);
+        let started = if matches!(command, InputCommand::MouseMove { .. }) {
+            crate::mouse_metrics::received()
+        } else { None };
         if !heartbeat_repeat && sink(command) {
+            if let Some(started) = started { crate::mouse_metrics::dispatched(started); }
             input_events.fetch_add(1, Ordering::Relaxed);
         }
         return true;
@@ -2875,6 +2881,63 @@ fn warn_unauthorized_control_packet(layout: &LayoutState, packet: &InputControlP
         },
         reason
     );
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn plain_cursor_move(payload: &[u8]) -> Option<(String, String, u64)> {
+    let packet = decode_input_packet(payload)?;
+    let InputEvent::MouseMove { screen_id, .. } = packet.event else { return None };
+    let cursor = packet.cursor?;
+    if packet.protocol != INPUT_PROTOCOL || packet.target_device_id.is_empty()
+        || screen_id.is_empty() || cursor.parked || packet.held.is_some()
+        || !packet.pair_secret.is_empty() || !packet.origin_device_id.is_empty()
+        || !packet.origin_transport_public_key.is_empty() || !packet.cluster_id.is_empty()
+    {
+        return None;
+    }
+    Some((packet.target_device_id, screen_id, cursor.sequence))
+}
+
+/// One QUIC connection, no waiting. Only replace consecutive absolute positions
+/// for the same screen. All retained packets still pass through authorization.
+/// Deliver boundaries before checking the drag state for the following pair.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn drain_mouse_batch<T: AsRef<[u8]>>(
+    pending: T,
+    next_ready: impl FnMut() -> Option<T>,
+    deliver: impl FnMut(&[u8]),
+) {
+    drain_mouse_batch_while(pending, next_ready, deliver,
+        || REMOTE_MOUSE_BUTTONS.load(Ordering::Relaxed) == 0);
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn drain_mouse_batch_while<T: AsRef<[u8]>>(
+    mut pending: T,
+    mut next_ready: impl FnMut() -> Option<T>,
+    mut deliver: impl FnMut(&[u8]),
+    may_merge: impl Fn() -> bool,
+) {
+    let mut previous = None;
+    for index in 1..32 {
+        let Some(next) = next_ready() else { break };
+        if index == 1 {
+            previous = plain_cursor_move(pending.as_ref());
+        }
+        let current = plain_cursor_move(next.as_ref());
+        let replace = matches!((&previous, &current),
+            (Some((a, screen_a, seq_a)), Some((b, screen_b, seq_b)))
+            if a == b && screen_a == screen_b && seq_b > seq_a
+                && may_merge());
+        if replace {
+            crate::mouse_metrics::coalesced();
+        } else {
+            deliver(pending.as_ref());
+        }
+        pending = next;
+        previous = current;
+    }
+    deliver(pending.as_ref());
 }
 
 fn decode_input_packet(payload: &[u8]) -> Option<InputPacket> {
@@ -3647,6 +3710,9 @@ struct WindowsCaptureContext {
     /// position so the remote cursor does not stop short of where it ended.
     move_pending: AtomicBool,
     pressed_keys: Mutex<Vec<u16>>,
+    keyboard_recovering: AtomicBool,
+    keyboard_recoveries: std::sync::atomic::AtomicU32,
+    keyboard_monitor_ready: AtomicBool,
     keyboard_hook_tick: std::sync::atomic::AtomicU32,
     keyboard_thread_id: Arc<std::sync::atomic::AtomicU32>,
     capture_thread_id: u32,
@@ -4282,9 +4348,6 @@ unsafe extern "system" fn windows_keyboard_proc(code: i32, wparam: usize, lparam
     let Some(receipt_tick) = windows_hook_receipt(context.keyboard_thread_id.load(Ordering::Relaxed)) else {
         return next();
     };
-    context
-        .keyboard_hook_tick
-        .store(receipt_tick, Ordering::Relaxed);
     // Synthetic logical ups must never change our record of the physical keys.
     if event.dwExtraInfo == crate::windows_input::KEYBOARD_INPUT_MARKER {
         return next();
@@ -4292,6 +4355,9 @@ unsafe extern "system" fn windows_keyboard_proc(code: i32, wparam: usize, lparam
     let message = wparam as u32;
     if !matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP) {
         return next();
+    }
+    if event.flags & LLKHF_INJECTED == 0 {
+        context.keyboard_hook_tick.store(receipt_tick, Ordering::Relaxed);
     }
     let key_code = event.vkCode as u16;
     let down = matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN);
@@ -4359,10 +4425,11 @@ unsafe extern "system" fn windows_keyboard_proc(code: i32, wparam: usize, lparam
     }
     // The idle observer passes ordinary typing to Windows while sharing is off.
     let active = context.active.lock().ok();
+    // A crossing may have completed while this callback waited for the mouse.
     let target = active
         .as_ref()
         .and_then(|active| active.as_ref())
-        .filter(|_| remote)
+        .filter(|_| running && context.remote_active.load(Ordering::Relaxed))
         .map(|active| active.target.clone());
     let Some(target) = target else {
         drop(active);
@@ -4475,6 +4542,16 @@ fn release_forwarded_keys_windows(context: &WindowsCaptureContext, target: &Inpu
 }
 
 #[cfg(target_os = "windows")]
+fn begin_windows_keyboard_recovery(context: &WindowsCaptureContext) {
+    context.keyboard_recovering.store(true, Ordering::Relaxed);
+    context.keyboard_hook_tick.store(0, Ordering::Relaxed);
+    if let Ok(mut target) = context.pending_drag_cross.lock() { *target = None; }
+    if let Ok(mut since) = context.drag_arm_since.lock() { *since = None; }
+    crate::windows_drop_catcher::disarm();
+    release_windows_remote_control(context, false);
+}
+
+#[cfg(target_os = "windows")]
 fn release_windows_remote_control(context: &WindowsCaptureContext, clear_clipboard: bool) {
     let active = context
         .active
@@ -4510,6 +4587,7 @@ fn release_windows_remote_control(context: &WindowsCaptureContext, clear_clipboa
     context.remote_active.store(false, Ordering::Relaxed);
     context.just_crossed.store(false, Ordering::Relaxed);
     if let Ok(mut gate) = context.return_edge_gate.lock() { gate.reset(); }
+    context.move_pending.store(false, Ordering::Relaxed);
     reset_mouse_move_timer(&context.last_mouse_move_sent);
     if let Some((x, y)) = return_point { set_windows_cursor(x.round() as i32, y.round() as i32); }
     show_windows_cursor_if_needed(context);
@@ -4627,7 +4705,9 @@ fn handle_windows_mouse_move(context: &WindowsCaptureContext, x: f64, y: f64, in
             return false;
         }
     }
-    if active.is_none() && (context.local_capture_hold.load(Ordering::Relaxed) || crate::input_guard::screenshot_is_active(&context.input_guard)) {
+    if active.is_none() && (context.keyboard_recovering.load(Ordering::Relaxed)
+        || context.local_capture_hold.load(Ordering::Relaxed)
+        || crate::input_guard::screenshot_is_active(&context.input_guard)) {
         if let Ok(mut last_point) = context.last_point.lock() { *last_point = Some((x, y)); }
         return false;
     }
@@ -4774,6 +4854,7 @@ fn handle_windows_mouse_move(context: &WindowsCaptureContext, x: f64, y: f64, in
                 &context.layout_state,
                 &context.input_events,
             );
+            context.move_pending.store(false, Ordering::Relaxed);
             reset_mouse_move_timer(&context.last_mouse_move_sent);
             show_windows_cursor_if_needed(context);
             if let Ok(mut last_return) = context.last_return.lock() {
@@ -4795,8 +4876,9 @@ fn handle_windows_mouse_move(context: &WindowsCaptureContext, x: f64, y: f64, in
         active_target.y = active_target
             .y
             .clamp(0.0, (active_target.current_screen.height - 1) as f64);
-        let due = should_send_mouse_move(&context.last_mouse_move_sent);
-        context.move_pending.store(!due, Ordering::Relaxed);
+        let changed = active_target.pixel_changed();
+        let due = changed && should_send_mouse_move(&context.last_mouse_move_sent);
+        context.move_pending.store(changed && !due, Ordering::Relaxed);
         if due
             && !send_remote_mouse_move(
                 &context.quic_transport,
@@ -4818,6 +4900,7 @@ fn handle_windows_mouse_move(context: &WindowsCaptureContext, x: f64, y: f64, in
                 context.remote_active.store(false, Ordering::Relaxed);
                 crate::windows_drop_catcher::disarm();
                 clear_clipboard_target(&context.clipboard_target);
+                context.move_pending.store(false, Ordering::Relaxed);
                 reset_mouse_move_timer(&context.last_mouse_move_sent);
                 reset_remote_button_mask(&context.remote_button_mask);
                 if let Ok(mut pressed) = context.pressed_keys.lock() {
@@ -4831,7 +4914,8 @@ fn handle_windows_mouse_move(context: &WindowsCaptureContext, x: f64, y: f64, in
                 return false;
             }
         }
-        hide_windows_cursor_if_needed(context);
+        // Entry and the 200 ms reassert maintain the cursor owner window.
+        drop(active);
         set_windows_cursor(anchor.0.round() as i32, anchor.1.round() as i32);
         return true;
     }
@@ -4912,6 +4996,7 @@ fn handle_windows_mouse_move(context: &WindowsCaptureContext, x: f64, y: f64, in
             &context.layout_state,
             &context.input_events,
         ) {
+            context.move_pending.store(false, Ordering::Relaxed);
             reset_mouse_move_timer(&context.last_mouse_move_sent);
             reset_remote_button_mask(&context.remote_button_mask);
             show_windows_cursor_if_needed(context);
@@ -5540,6 +5625,7 @@ fn handle_macos_mouse_move(
                 pull_remote_drag_on_return(context, &target);
                 // Keep the clipboard peer so copies still sync after returning.
                 release_held_remote_inputs_macos(context, &target);
+                context.move_pending.store(false, Ordering::Relaxed);
                 reset_mouse_move_timer(&context.last_mouse_move_sent);
                 reset_cursor_repin_timer(context);
                 if let Ok(mut anchor) = context.anchor.lock() {
@@ -5571,8 +5657,9 @@ fn handle_macos_mouse_move(
             // is paced out, retain the accumulated remote position and send it
             // once the anchor has been restored instead of moving both cursors.
             let cursor_ready = repin_macos_cursor_if_drifted(context, location);
-            let due = cursor_ready && should_send_mouse_move(&context.last_mouse_move_sent);
-            context.move_pending.store(!due, Ordering::Relaxed);
+            let changed = active_target.pixel_changed();
+            let due = changed && cursor_ready && should_send_mouse_move(&context.last_mouse_move_sent);
+            context.move_pending.store(changed && !due, Ordering::Relaxed);
             if due
                 && !send_remote_mouse_move(
                     &context.quic_transport,
@@ -5598,6 +5685,7 @@ fn handle_macos_mouse_move(
                         .suppress_next_mouse_delta
                         .store(false, Ordering::Relaxed);
                     clear_clipboard_target(&context.clipboard_target);
+                    context.move_pending.store(false, Ordering::Relaxed);
                     reset_mouse_move_timer(&context.last_mouse_move_sent);
                     reset_cursor_repin_timer(context);
                     reset_remote_button_mask(&context.remote_button_mask);
@@ -5648,6 +5736,7 @@ fn handle_macos_mouse_move(
             &context.layout_state,
             &context.input_events,
         ) {
+            context.move_pending.store(false, Ordering::Relaxed);
             reset_mouse_move_timer(&context.last_mouse_move_sent);
             reset_remote_button_mask(&context.remote_button_mask);
             reset_cursor_repin_timer(context);
@@ -5659,6 +5748,7 @@ fn handle_macos_mouse_move(
         // Hide before moving the local anchor, using the already decoded cursor.
         hide_and_pin_macos_cursor(context, active_target.target.edge, anchor);
         let cursor_setup_us = hide_started.elapsed().as_micros();
+        context.move_pending.store(false, Ordering::Relaxed);
         reset_mouse_move_timer(&context.last_mouse_move_sent);
         reset_cursor_repin_timer(context);
         reset_remote_button_mask(&context.remote_button_mask);
@@ -6453,6 +6543,7 @@ fn crossing_target(
                 target: target.clone(),
                 return_point: Some((x, y)),
                 current_screen,
+                last_sent_pixel: new_sent_pixel(),
                 current_screen_id: target.screen_id.clone(),
                 x: remote_x,
                 y: remote_y,
@@ -6584,6 +6675,7 @@ fn update_active_remote_screen(
     }) {
         active.x = global_x - screen.x as f64;
         active.y = global_y - screen.y as f64;
+        active.last_sent_pixel = new_sent_pixel();
         active.current_screen_id = screen.id.clone();
         active.current_screen = screen.clone();
         return false;
@@ -6769,8 +6861,10 @@ fn flush_pending_mouse_move(
         return;
     }
     move_pending.store(false, Ordering::Relaxed);
-    if let Some(active) = active.lock().ok().and_then(|active| active.clone()) {
-        send_remote_mouse_move(quic_transport, &active, layout_state, input_events);
+    if let Ok(slot) = active.lock() {
+        if let Some(active) = slot.as_ref().filter(|target| target.pixel_changed()) {
+            send_remote_mouse_move(quic_transport, active, layout_state, input_events);
+        }
     }
 }
 
@@ -6781,8 +6875,20 @@ fn flush_pending_mouse_move(
 fn held_heartbeat_due() -> bool {
     SENDER_HELD
         .lock()
-        .map(|state| !state.held.is_empty() && state.due(Instant::now()))
+        .map(|state| state.heartbeat_due(Instant::now()))
         .unwrap_or(false)
+}
+
+fn new_sent_pixel() -> Arc<std::sync::atomic::AtomicI64> {
+    // Screen-local coordinates are nonnegative, so (-1, -1) is never sent.
+    Arc::new(std::sync::atomic::AtomicI64::new(pack_remote_position(-1, -1)))
+}
+
+impl ActiveTarget {
+    fn pixel_changed(&self) -> bool {
+        let pixel = pack_remote_position(self.x.round() as i32, self.y.round() as i32);
+        self.last_sent_pixel.load(Ordering::Relaxed) != pixel
+    }
 }
 
 fn send_remote_mouse_move(
@@ -6791,17 +6897,20 @@ fn send_remote_mouse_move(
     layout_state: &Arc<Mutex<LayoutState>>,
     input_events: &Arc<AtomicU64>,
 ) -> bool {
-    send_packet(
+    let x = active.x.round() as i32;
+    let y = active.y.round() as i32;
+    let sent = send_packet(
         quic_transport,
         &active.target,
-        InputEvent::MouseMove {
-            screen_id: active.current_screen_id.clone(),
-            x: active.x.round() as i32,
-            y: active.y.round() as i32,
-        },
+        InputEvent::MouseMove { screen_id: active.current_screen_id.clone(), x, y },
         layout_state,
         input_events,
-    )
+    );
+    if sent {
+        crate::mouse_metrics::sent();
+        active.last_sent_pixel.store(pack_remote_position(x, y), Ordering::Relaxed);
+    }
+    sent
 }
 
 fn local_anchor_point(active: &ActiveTarget) -> (f64, f64) {
@@ -6937,6 +7046,7 @@ fn enter_remote_target_macos(context: &MacCaptureContext, active_target: ActiveT
         &context.layout_state,
         &context.input_events,
     ) {
+        context.move_pending.store(false, Ordering::Relaxed);
         reset_mouse_move_timer(&context.last_mouse_move_sent);
         reset_remote_button_mask(&context.remote_button_mask);
         reset_cursor_repin_timer(context);
@@ -6951,6 +7061,7 @@ fn enter_remote_target_macos(context: &MacCaptureContext, active_target: ActiveT
     }
     dismiss_macos_dock_ui_if_up();
     hide_and_pin_macos_cursor(context, active_target.target.edge, anchor);
+    context.move_pending.store(false, Ordering::Relaxed);
     reset_mouse_move_timer(&context.last_mouse_move_sent);
     reset_cursor_repin_timer(context);
     reset_remote_button_mask(&context.remote_button_mask);
@@ -7000,6 +7111,7 @@ fn return_to_local_macos(context: &MacCaptureContext) {
     }
     pull_remote_drag_on_return(context, &target);
     release_held_remote_inputs_macos(context, &target);
+    context.move_pending.store(false, Ordering::Relaxed);
     reset_mouse_move_timer(&context.last_mouse_move_sent);
     reset_cursor_repin_timer(context);
     if let Ok(mut anchor) = context.anchor.lock() {
@@ -7120,6 +7232,7 @@ fn drain_switch_request_windows(context: &WindowsCaptureContext) {
         Err(_) => return,
     };
     let Some(direction) = direction else { return };
+    if context.keyboard_recovering.load(Ordering::Relaxed) { return; }
     let current_point = windows_current_cursor_point();
     match request_screen_switch_from_point(
         direction,
@@ -7147,7 +7260,6 @@ fn drain_switch_request_windows(context: &WindowsCaptureContext) {
                 &context.layout_state,
                 &context.input_events,
             ) {
-                context.remote_active.store(true, Ordering::Relaxed);
                 set_control_clipboard_target(
                     &context.clipboard_target,
                     &active_target,
@@ -7155,6 +7267,7 @@ fn drain_switch_request_windows(context: &WindowsCaptureContext) {
                 );
                 if let Ok(mut active) = context.active.lock() {
                     *active = Some(active_target);
+                    context.remote_active.store(true, Ordering::Relaxed);
                 }
                 if let Ok(mut anchor_state) = context.anchor.lock() {
                     *anchor_state = Some(anchor);
@@ -7163,6 +7276,7 @@ fn drain_switch_request_windows(context: &WindowsCaptureContext) {
                 // first-delta guard would eat the user's first real movement.
                 context.just_crossed.store(false, Ordering::Relaxed);
             } else {
+                context.move_pending.store(false, Ordering::Relaxed);
                 reset_mouse_move_timer(&context.last_mouse_move_sent);
                 reset_remote_button_mask(&context.remote_button_mask);
                 let (x, y) = local_hotkey_return_point(&active_target);
@@ -9438,6 +9552,43 @@ mod tests {
     }
 
     #[test]
+    fn idle_pixels_and_forced_position_snapshots_do_not_repeat() {
+        let layout = layout_for_target_tests();
+        let targets = build_input_targets(&layout, &layout);
+        let mut active = crossing_target(&targets, &[], 1919.0, 540.0, 3.0, 0.0).unwrap();
+        active.x = 10.;
+        active.y = 20.;
+        assert!(active.pixel_changed());
+        let forced = active.clone();
+        forced.last_sent_pixel.store(pack_remote_position(10, 20), Ordering::Relaxed);
+        for i in 0..1000 {
+            active.x = 10. + i as f64 / 2500.;
+            assert!(!active.pixel_changed());
+        }
+        active.x += 0.2;
+        assert!(active.pixel_changed());
+        active.x = 10.;
+        assert!(!active.pixel_changed());
+        active.last_sent_pixel = new_sent_pixel();
+        assert!(active.pixel_changed(), "a different screen must get its first position");
+    }
+
+    #[test]
+    fn idle_controller_only_needs_heartbeats_during_a_hold() {
+        let now = Instant::now();
+        let mut state = SenderHeld { held: HeldInputs::default(), last_attached: None };
+        assert!(!state.heartbeat_due(now));
+        for event in [InputEvent::Key { key_code: 1, down: true },
+                      InputEvent::MouseButton { button: MouseButton::Left, down: true }] {
+            state.track(&event, now);
+            assert!(!state.heartbeat_due(now + HELD_REFRESH - Duration::from_millis(1)));
+            assert!(state.heartbeat_due(now + HELD_REFRESH));
+            state.held = HeldInputs::default();
+            assert!(!state.heartbeat_due(now + Duration::from_secs(5)));
+        }
+    }
+
+    #[test]
     fn hook_watchdog_does_not_reinstall_for_an_idle_gap_and_queued_callback() {
         let now = Instant::now();
         let mut watchdog = WindowsHookWatchdog::default();
@@ -10135,6 +10286,7 @@ mod tests {
             target,
             return_point: None,
             current_screen,
+            last_sent_pixel: new_sent_pixel(),
             current_screen_id: "scr-1".into(),
             x: 100.0,
             y: 1079.0,
@@ -10194,6 +10346,7 @@ mod tests {
             target,
             return_point: None,
             current_screen,
+            last_sent_pixel: new_sent_pixel(),
             current_screen_id: "local-display-1".into(),
             x: 0.0,
             y: 500.0,
@@ -10246,6 +10399,7 @@ mod tests {
             target,
             return_point: None,
             current_screen,
+            last_sent_pixel: new_sent_pixel(),
             current_screen_id: "local-display-1".into(),
             x: 1.0,
             y: 500.0,
@@ -10379,6 +10533,7 @@ mod tests {
             target,
             return_point: None,
             current_screen: remote.clone(),
+            last_sent_pixel: new_sent_pixel(),
             current_screen_id: remote.id.clone(),
             x: 12.0,
             y: 700.0,
@@ -10637,6 +10792,7 @@ mod tests {
         let target = target_for_coordinate_tests();
         let screen = target.remote_screen.clone();
         let mut active = ActiveTarget { target, return_point: None, current_screen: screen.clone(),
+            last_sent_pixel: new_sent_pixel(),
             current_screen_id: screen.id.clone(), x: screen.width as f64 / 2.0, y: screen.height as f64 / 2.0 };
         let center = (active.x as i32, active.y as i32);
         assert_eq!(remote_park_point(&active), (screen.width - 1, center.1));
@@ -10691,6 +10847,7 @@ mod tests {
                 target,
                 return_point: None,
                 current_screen,
+                last_sent_pixel: new_sent_pixel(),
                 current_screen_id: "local-display-1".into(),
                 x: x + dx,
                 y: y + dy,
@@ -10886,6 +11043,47 @@ mod tests {
         assert_eq!(decode_input_packet(&with).unwrap().cursor, Some(cursor));
         let without = rmp_serde::to_vec_named(&InputPacketRef { cursor: None, ..packet }).unwrap();
         assert_eq!(decode_input_packet(&without).unwrap().cursor, None);
+    }
+
+    #[test]
+    fn mouse_batch_only_replaces_ordered_plain_moves_within_one_screen() {
+        let packet = |sequence: u64| InputPacket {
+            protocol: INPUT_PROTOCOL.into(), target_device_id: "client".into(),
+            origin_device_id: String::new(), origin_port: 1,
+            origin_transport_public_key: String::new(), origin_protocol_version: 1,
+            cluster_id: String::new(), pair_secret: String::new(),
+            event: InputEvent::MouseMove { screen_id: "a".into(), x: sequence as i32, y: 5 },
+            held: None, cursor: Some(RemoteCursorState { sequence, parked: false }),
+        };
+        let encode = |p| rmp_serde::to_vec_named(&p).unwrap();
+        let plain = |sequence| encode(packet(sequence));
+        let drain = |batch: Vec<Vec<u8>>| {
+            let mut batch = batch.into_iter();
+            let mut result = Vec::new();
+            drain_mouse_batch_while(batch.next().unwrap(), || batch.next(), |bytes| result.push(bytes.to_vec()), || true);
+            result
+        };
+        let mut drag = Vec::new();
+        let mut queue = (2..=4).map(plain);
+        drain_mouse_batch_while(plain(1), || queue.next(), |bytes| drag.push(bytes.to_vec()), || false);
+        assert_eq!(drag, (1..=4).map(plain).collect::<Vec<_>>());
+        assert_eq!(drain(vec![plain(1)]), vec![plain(1)]);
+        assert_eq!(drain((1..=1000).map(plain).collect()), vec![plain(32)]);
+        assert_eq!(drain(vec![plain(3), plain(2)]), vec![plain(3), plain(2)]);
+        for boundary in [
+            encode(InputPacket { pair_secret: "proof".into(), ..packet(3) }),
+            encode(InputPacket { held: Some(HeldInputs::default()), ..packet(3) }),
+            encode(InputPacket { cursor: None, ..packet(3) }),
+            encode(InputPacket { cursor: Some(RemoteCursorState { sequence: 3, parked: true }), ..packet(3) }),
+            encode(InputPacket { target_device_id: "other".into(), ..packet(3) }),
+            encode(InputPacket { event: InputEvent::MouseMove { screen_id: "b".into(), x: 3, y: 5 }, ..packet(3) }),
+            encode(InputPacket { event: InputEvent::Scroll { delta_x: 0, delta_y: 1 }, ..packet(3) }),
+            encode(InputPacket { event: InputEvent::MouseButton { button: MouseButton::Left, down: true }, ..packet(3) }),
+            vec![0,1,2],
+        ] {
+            let result = drain(vec![plain(1), plain(2), boundary.clone(), plain(4), plain(5)]);
+            assert_eq!(result, vec![plain(2), boundary, plain(5)]);
+        }
     }
 
     #[test]

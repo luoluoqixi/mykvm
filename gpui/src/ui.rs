@@ -47,6 +47,7 @@ macro_rules! localized_format {
     };
 }
 
+mod input_status;
 mod layout;
 mod pairing;
 mod settings;
@@ -63,6 +64,7 @@ enum Page {
 pub(crate) struct MainView {
     app: AppHandle,
     snapshot: AppStateSnapshot,
+    input_status: input_status::LiveInput,
     page: Page,
     host: Entity<InputState>,
     pairing: pairing::PairingState,
@@ -77,7 +79,8 @@ pub(crate) struct MainView {
     settings: settings::SettingsState,
     _activation: Subscription,
     _appearance: Subscription,
-    _refresh: Task<()>,
+    _visibility: Subscription,
+    refresh: Option<Task<()>>,
 }
 
 impl MainView {
@@ -125,46 +128,28 @@ impl MainView {
             }
         });
         let settings = settings::SettingsState::new(&app, &snapshot.layout, window, cx);
-        let refresh = cx.spawn_in(window, async move |view, cx| loop {
-            cx.background_executor()
-                .timer(Duration::from_millis(900))
-                .await;
-            let sample = view
-                .update_in(cx, |view, _, _| {
-                    view.page == Page::Settings && view.snapshot.layout.performance_monitor
-                })
-                .unwrap_or(false);
-            let (snapshot, performance) = cx
-                .background_executor()
-                .spawn(async move {
-                    (
-                        state.snapshot(),
-                        sample.then(|| settings::Performance::read(state)).flatten(),
-                    )
-                })
-                .await;
-            if view
-                .update_in(cx, |view, window, cx| {
-                    view.snapshot = snapshot;
-                    if view.busy.is_none() {
-                        view.settings.sync_mouse_rate(
-                            view.snapshot.layout.mouse_move_rate_hz,
-                            window,
-                            cx,
-                        );
-                    }
-                    view.settings.record_performance(performance);
-                    view.sync_pairing_dialog(window, cx);
+        let visibility =
+            cx.observe_window_visibility(window, move |view, visibility, window, cx| {
+                if visibility.is_visible() {
+                    view.input_status.update(state, &view.snapshot, true);
+                    view.refresh = Some(Self::refresh_panel(state, window, cx));
                     cx.notify();
-                })
-                .is_err()
-            {
-                break;
-            }
-        });
+                } else {
+                    // Dropping the task also cancels its timer while minimized.
+                    view.refresh = None;
+                    view.input_status = input_status::LiveInput::INACTIVE;
+                    view.settings.record_performance(None);
+                }
+            });
+        let mut input_status = input_status::LiveInput::INACTIVE;
+        input_status.update(state, &snapshot, window.is_visible());
+        let refresh = window
+            .is_visible()
+            .then(|| Self::refresh_panel(state, window, cx));
         Self {
             app,
             snapshot,
+            input_status,
             page: Page::Devices,
             host: cx.new(|cx| {
                 InputState::new(window, cx)
@@ -182,8 +167,56 @@ impl MainView {
             settings,
             _activation: activation,
             _appearance: appearance,
-            _refresh: refresh,
+            _visibility: visibility,
+            refresh,
         }
+    }
+
+    fn refresh_panel(
+        state: &'static crate::AppRuntime,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        cx.spawn_in(window, async move |view, cx| loop {
+            // Reuse the panel refresh for input status. No separate input timer.
+            cx.background_executor().timer(Duration::from_secs(1)).await;
+            let sample = view
+                .update_in(cx, |view, _, _| {
+                    view.page == Page::Settings && view.snapshot.layout.performance_monitor
+                })
+                .unwrap_or(false);
+            let (snapshot, performance) = cx
+                .background_executor()
+                .spawn(async move {
+                    (
+                        state.snapshot(),
+                        sample.then(|| settings::Performance::read(state)).flatten(),
+                    )
+                })
+                .await;
+            if view
+                .update_in(cx, |view, window, cx| {
+                    if !window.is_visible() {
+                        return;
+                    }
+                    view.input_status.update(state, &snapshot, true);
+                    view.snapshot = snapshot;
+                    if view.busy.is_none() {
+                        view.settings.sync_mouse_rate(
+                            view.snapshot.layout.mouse_move_rate_hz,
+                            window,
+                            cx,
+                        );
+                    }
+                    view.settings.record_performance(performance);
+                    view.sync_pairing_dialog(window, cx);
+                    cx.notify();
+                })
+                .is_err()
+            {
+                break;
+            }
+        })
     }
 
     pub(crate) fn notice(&mut self, message: String, cx: &mut Context<Self>) {
@@ -225,6 +258,12 @@ impl MainView {
                 .await;
             let _ = view.update(cx, |view, cx| {
                 view.busy = None;
+                if view.snapshot.runtime.started != snapshot.runtime.started
+                    || view.snapshot.layout.machine_role != snapshot.layout.machine_role
+                {
+                    view.input_status
+                        .update(view.app.state(), &snapshot, view.refresh.is_some());
+                }
                 view.snapshot = snapshot;
                 match result {
                     Ok(value) => finish(view, value, cx),
@@ -1410,12 +1449,7 @@ impl MainView {
         } else if let Some(label) = self.busy {
             footer = footer.child(muted(label, cx).w_full().max_w(rems(64.)).mx_auto());
         }
-        footer.child(
-            muted(concat!("GPUI v", env!("CARGO_PKG_VERSION")), cx)
-                .w_full()
-                .max_w(rems(64.))
-                .mx_auto(),
-        )
+        footer.child(self.render_input_status(cx))
     }
 }
 
