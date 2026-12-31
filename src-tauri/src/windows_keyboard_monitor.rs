@@ -1,11 +1,12 @@
 use std::time::{Duration, Instant};
 
-/// Successful installation is not evidence of actual keyboard callbacks.
-/// Escalate repeated unconfirmed rebuilds to the live mouse capture queue.
+/// Rate-limit unhook/install gaps even when a single good callback interrupts
+/// a burst of failures. Only new, unmatched input may trigger another attempt.
 #[derive(Default)]
 pub(crate) struct KeyboardCaptureRecovery {
-    unconfirmed_rebuilds: u8,
-    pending_tick: Option<u32>,
+    last_attempt: Option<Instant>,
+    burst: u8,
+    unconfirmed: u8,
 }
 
 impl KeyboardCaptureRecovery {
@@ -13,21 +14,86 @@ impl KeyboardCaptureRecovery {
         *self = Self::default();
     }
 
-    pub(crate) fn next_rebuild_on_owner_thread(&mut self) -> bool {
-        self.unconfirmed_rebuilds = self.unconfirmed_rebuilds.saturating_add(1);
-        self.unconfirmed_rebuilds >= 2
+    pub(crate) fn callbacks_resumed(&mut self) {
+        self.unconfirmed = 0;
     }
 
-    pub(crate) fn await_callbacks(&mut self) {
-        self.pending_tick = Some(0);
+    pub(crate) fn rebuild_due(&mut self, now: Instant) -> bool {
+        if let Some(last) = self.last_attempt {
+            let age = now.saturating_duration_since(last);
+            let delay = match self.burst {
+                1 => 750,
+                2 => 2000,
+                _ => 5000,
+            };
+            if age < Duration::from_millis(delay) {
+                return false;
+            }
+            if age >= Duration::from_secs(10) {
+                self.burst = 0;
+            }
+        }
+        self.last_attempt = Some(now);
+        self.burst = self.burst.saturating_add(1);
+        self.unconfirmed = self.unconfirmed.saturating_add(1);
+        true
     }
 
-    pub(crate) fn callbacks_resumed(&mut self, tick: u32) -> bool {
-        if tick != 0 && self.pending_tick.is_some_and(|previous| previous != tick) {
-            self.reset();
-            true
-        } else {
-            false
+    pub(crate) fn use_owner_thread(&self) -> bool {
+        // A fallback that also failed should not permanently put keyboard work
+        // on the high-frequency mouse queue.
+        self.unconfirmed == 2
+    }
+}
+
+fn valid_raw_key(vk: u16, make_code: u16) -> bool {
+    (1..0xff).contains(&vk) && make_code != 0xff
+}
+
+pub(crate) fn win_slot(key: u16, down: bool) -> Option<usize> {
+    match key {
+        0x5b => Some(usize::from(!down)),
+        0x5c => Some(2 + usize::from(!down)),
+        _ => None,
+    }
+}
+
+// A callback for Shift, the other Windows key, or just the matching key-up
+// cannot confirm a missing Windows key-down. Store timing only, never text.
+#[derive(Default)]
+pub(crate) struct WinKeyHealth {
+    edges: [KeyboardHookWatchdog; 4],
+    reported_up: [u32; 2],
+}
+
+impl WinKeyHealth {
+    pub(crate) fn observe(&mut self, hooks: [u32; 4], raw: [u32; 4], now: Instant) -> bool {
+        let mut missing = false;
+        for (i, edge) in self.edges.iter_mut().enumerate() {
+            missing |= edge.observe(hooks[i], raw[i], now);
+        }
+        missing
+    }
+
+    // A later unrelated key can hide a missed release from the global watchdog.
+    // Do not release a new press that happened after the unmatched key-up.
+    pub(crate) fn take_lost_releases(&mut self, hooks: [u32; 4], now: Instant) -> [bool; 2] {
+        std::array::from_fn(|side| {
+            let up = &self.edges[side * 2 + 1];
+            let tick = up.last_raw_tick;
+            if !up.expired(now) || self.reported_up[side] == tick {
+                return false;
+            }
+            self.reported_up[side] = tick;
+            let down = hooks[side * 2];
+            down != 0 && tick.wrapping_sub(down) as i32 > 0
+        })
+    }
+
+    pub(crate) fn reset(&mut self, raw: [u32; 4]) {
+        self.reported_up = [0; 2];
+        for (edge, tick) in self.edges.iter_mut().zip(raw) {
+            edge.reset(tick);
         }
     }
 }
@@ -46,13 +112,17 @@ impl KeyboardHookWatchdog {
         self.missing_since = None;
     }
 
+    pub(crate) fn verified(hook_tick: u32, raw_tick: u32) -> bool {
+        hook_tick != 0 && (raw_tick == 0 || raw_tick.wrapping_sub(hook_tick) as i32 <= 32)
+    }
+
     pub(crate) fn observe(&mut self, hook_tick: u32, raw_tick: u32, now: Instant) -> bool {
         let raw_progress = raw_tick != 0
             && (self.last_raw_tick == 0 || raw_tick.wrapping_sub(self.last_raw_tick) as i32 > 0);
         self.last_raw_tick = raw_tick;
-        // WM_INPUT's posted time precedes the matching hook's receipt time.
-        // Allow a small timing margin and service the queue before observing.
-        if raw_tick == 0 || (hook_tick != 0 && raw_tick.wrapping_sub(hook_tick) as i32 <= 32) {
+        // Both message timestamps use the system tick clock. Allow a small
+        // margin for separate delivery paths and service the queue first.
+        if raw_tick == 0 || Self::verified(hook_tick, raw_tick) {
             self.missing_since = None;
             return false;
         }
@@ -61,6 +131,10 @@ impl KeyboardHookWatchdog {
         }
         // One missed key is enough evidence. Unlike GetLastInputInfo, this is
         // keyboard-specific, so idle after that key must not erase the evidence.
+        self.expired(now)
+    }
+
+    fn expired(&self, now: Instant) -> bool {
         self.missing_since
             .is_some_and(|since| now.saturating_duration_since(since) >= Duration::from_millis(100))
     }
@@ -95,6 +169,7 @@ mod platform {
 
     pub(crate) struct KeyboardMonitor {
         window: HWND,
+        win_ticks: std::cell::Cell<[u32; 4]>,
         raw_tick: Arc<AtomicU32>,
         physical: Mutex<crate::shortcut_keys::ShortcutKeys>,
         shared_keys: Arc<Mutex<crate::shortcut_keys::ShortcutKeys>>,
@@ -154,6 +229,7 @@ mod platform {
             raw_tick.store(0, Ordering::Relaxed);
             Some(Self {
                 window,
+                win_ticks: std::cell::Cell::default(),
                 raw_tick,
                 physical,
                 shared_keys,
@@ -180,9 +256,17 @@ mod platform {
                     && read != u32::MAX
                     && input.header.dwType == RIM_TYPEKEYBOARD
                 {
-                    if !input.header.hDevice.is_null() {
+                    let keyboard = unsafe { input.data.keyboard };
+                    if !input.header.hDevice.is_null()
+                        && super::valid_raw_key(keyboard.VKey, keyboard.MakeCode)
+                    {
                         self.raw_tick.store(message.time, Ordering::Relaxed);
-                        let keyboard = unsafe { input.data.keyboard };
+                        if let Some(slot) = super::win_slot(keyboard.VKey, keyboard.Flags & 1 == 0)
+                        {
+                            let mut ticks = self.win_ticks.get();
+                            ticks[slot] = message.time;
+                            self.win_ticks.set(ticks);
+                        }
                         let key = match keyboard.VKey {
                             0x10 => {
                                 if keyboard.MakeCode == 0x36 {
@@ -224,6 +308,10 @@ mod platform {
             }
         }
 
+        pub(crate) fn win_ticks(&self) -> [u32; 4] {
+            self.win_ticks.get()
+        }
+
         pub(crate) fn reconcile_physical_keys(&self) {
             if let (Ok(physical), Ok(mut shared)) = (self.physical.lock(), self.shared_keys.lock())
             {
@@ -263,26 +351,64 @@ mod tests {
     use super::*;
 
     #[test]
-    fn repeated_rebuilds_without_callbacks_fall_back_to_the_live_capture_queue() {
+    fn recurring_failures_back_off_even_after_one_good_callback() {
+        let now = Instant::now();
         let mut recovery = KeyboardCaptureRecovery::default();
-        assert!(!recovery.next_rebuild_on_owner_thread());
-        recovery.await_callbacks();
-        assert!(!recovery.callbacks_resumed(0));
-        assert!(recovery.next_rebuild_on_owner_thread());
-        recovery.await_callbacks();
-        assert!(!recovery.callbacks_resumed(0));
-        assert!(recovery.callbacks_resumed(1234));
-        assert!(!recovery.next_rebuild_on_owner_thread());
+        assert!(recovery.rebuild_due(now));
+        assert!(!recovery.use_owner_thread());
+        recovery.callbacks_resumed();
+        assert!(!recovery.rebuild_due(now + Duration::from_millis(491)));
+        assert!(recovery.rebuild_due(now + Duration::from_millis(750)));
+        assert!(!recovery.use_owner_thread());
+        assert!(!recovery.rebuild_due(now + Duration::from_secs(2)));
+        assert!(recovery.rebuild_due(now + Duration::from_secs(3)));
+        assert!(recovery.use_owner_thread());
+        assert!(!recovery.rebuild_due(now + Duration::from_secs(7)));
+        assert!(recovery.rebuild_due(now + Duration::from_secs(8)));
+        assert!(!recovery.use_owner_thread());
+        recovery.reset();
+        assert!(recovery.rebuild_due(now + Duration::from_secs(9)));
     }
 
     #[test]
-    fn a_rebuilt_queue_with_real_callbacks_does_not_trigger_fallback() {
-        let mut recovery = KeyboardCaptureRecovery::default();
-        for tick in [100, 200, 300] {
-            assert!(!recovery.next_rebuild_on_owner_thread());
-            recovery.await_callbacks();
-            assert!(recovery.callbacks_resumed(tick));
-        }
+    fn shift_and_other_win_edges_cannot_verify_a_missing_left_win_down() {
+        let mut win = WinKeyHealth::default();
+        let now = Instant::now();
+        let raw = [100, 160, 0, 0];
+        let hooks = [0, 160, 200, 0];
+        assert!(!win.observe(hooks, raw, now));
+        assert!(KeyboardHookWatchdog::verified(300, 300));
+        assert!(win.observe(hooks, raw, now + Duration::from_millis(200)));
+        assert!(win.observe(hooks, raw, now + Duration::from_secs(2)));
+        assert!(!win.observe([2500, 160, 200, 0], raw, now + Duration::from_secs(3)));
+        assert_eq!(win_slot(0x5b, true), Some(0));
+        assert_eq!(win_slot(0x5c, false), Some(3));
+        assert_eq!(win_slot(0xa0, true), None);
+    }
+
+    #[test]
+    fn a_missed_win_release_is_reported_once_and_never_releases_a_new_press() {
+        let mut win = WinKeyHealth::default();
+        let now = Instant::now();
+        let raw = [100, 200, 100, 220];
+        let hooks = [100, 0, 300, 0];
+        win.observe(hooks, raw, now);
+        assert_eq!(win.take_lost_releases(hooks, now), [false, false]);
+        let later = now + Duration::from_millis(120);
+        assert!(win.observe(hooks, raw, later));
+        assert_eq!(win.take_lost_releases(hooks, later), [true, false]);
+        assert_eq!(win.take_lost_releases(hooks, later), [false, false]);
+        win.reset(raw);
+        assert!(!win.observe(hooks, raw, later));
+    }
+
+    #[test]
+    fn reject_keyboard_overruns_and_non_keys() {
+        assert!(!valid_raw_key(0xff, 1));
+        assert!(!valid_raw_key(0, 1));
+        assert!(!valid_raw_key(0x5b, 0xff));
+        assert!(valid_raw_key(0x5b, 0x5b));
+        assert!(valid_raw_key(0xa0, 0));
     }
 
     #[test]

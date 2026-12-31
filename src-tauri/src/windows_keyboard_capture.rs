@@ -17,6 +17,18 @@ use windows_sys::Win32::{
     },
 };
 
+fn remove_hook(hook: windows_sys::Win32::UI::WindowsAndMessaging::HHOOK) {
+    if hook.is_null() {
+        return;
+    }
+    if unsafe { UnhookWindowsHookEx(hook) } == 0 {
+        let error = std::io::Error::last_os_error();
+        log::warn!("Windows keyboard hook removal failed: {error}");
+    } else {
+        log::info!("Windows keyboard hook removal succeeded");
+    }
+}
+
 /// Normally the keyboard hook has its own queue. Recovery can instead use the
 /// known-live mouse queue after repeated installs produce no actual callbacks.
 pub(crate) struct KeyboardCapture {
@@ -61,6 +73,7 @@ impl KeyboardCapture {
                 let mut desktop_default = true;
                 let mut monitor = None;
                 let mut watchdog = crate::windows_keyboard_monitor::KeyboardHookWatchdog::default();
+                let mut recovery = crate::windows_keyboard_monitor::KeyboardCaptureRecovery::default();
                 while !worker_stop.load(Ordering::Relaxed) {
                     let idle = worker_idle.load(Ordering::Relaxed);
                     if idle && monitor.is_none() {
@@ -90,28 +103,33 @@ impl KeyboardCapture {
                         if idle && desktop_default {
                             if let Some((tick, raw, _)) = crate::input::keyboard_hook_health() {
                                 let raw_tick = raw.load(Ordering::Relaxed);
-                                if watchdog.observe(tick, raw_tick, std::time::Instant::now()) {
+                                let now = std::time::Instant::now();
+                                if watchdog.observe(tick, raw_tick, now) && recovery.rebuild_due(now) {
                                     if let Some(monitor) = &monitor {
                                         monitor.reconcile_physical_keys();
                                     }
-                                    UnhookWindowsHookEx(hook);
-                                    hook = SetWindowsHookExW(
+                                    let replacement = SetWindowsHookExW(
                                         WH_KEYBOARD_LL,
                                         callback,
                                         std::ptr::null_mut(),
                                         0,
                                     );
-                                    watchdog.reset(raw_tick);
-                                    log::warn!("restored the idle keyboard shortcut observer");
+                                    if replacement.is_null() {
+                                        let error = std::io::Error::last_os_error();
+                                        log::warn!("idle keyboard shortcut observer replacement failed: {error}");
+                                    } else {
+                                        remove_hook(hook);
+                                        hook = replacement;
+                                        watchdog.reset(raw_tick);
+                                        log::warn!("reinstalled the idle keyboard shortcut observer");
+                                    }
                                 }
                             }
                         }
                         MsgWaitForMultipleObjects(0, std::ptr::null(), 0, 20, QS_ALLINPUT);
                     }
                 }
-                unsafe {
-                    UnhookWindowsHookEx(hook);
-                }
+                remove_hook(hook);
                 let _ = owner.compare_exchange(id, 0, Ordering::Relaxed, Ordering::Relaxed);
             })
             .map_err(|error| error.to_string())?;
@@ -176,9 +194,7 @@ impl KeyboardCapture {
     fn stop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some((hook, owner, id)) = self.owner_hook.take() {
-            unsafe {
-                UnhookWindowsHookEx(hook as _);
-            }
+            remove_hook(hook as _);
             let _ = owner.compare_exchange(id, 0, Ordering::Relaxed, Ordering::Relaxed);
         }
         if let Some(thread) = self.thread.take() {

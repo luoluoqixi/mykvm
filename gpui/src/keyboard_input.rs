@@ -4,6 +4,7 @@ pub(crate) enum HookStatus {
     Waiting,
     Verified(u32),
     Recovering,
+    WinKeyUnverified,
     MonitorUnavailable,
     Suspended,
 }
@@ -41,6 +42,9 @@ pub(crate) fn hook_status() -> HookStatus {
         }
         if !context.keyboard_monitor_ready.load(Ordering::Relaxed) {
             return HookStatus::MonitorUnavailable;
+        }
+        if context.win_key_missing.load(Ordering::Relaxed) {
+            return HookStatus::WinKeyUnverified;
         }
         return if context.keyboard_hook_tick.load(Ordering::Relaxed) == 0 {
             HookStatus::Waiting

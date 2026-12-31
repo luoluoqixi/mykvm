@@ -78,8 +78,11 @@ impl ShortcutKeys {
     pub(crate) fn reconcile_physical(&mut self, observed: &Self) {
         self.physical_modifiers = observed.physical_modifiers;
         self.physical_down = observed.physical_down;
-        for (consumed, down) in self.consumed.iter_mut().zip(self.physical_down) {
-            *consumed &= down;
+        for (i, down) in self.physical_down.iter().enumerate() {
+            self.consumed[i] &= down;
+            // A missed local key-up must not pass the next remote key-up
+            // through to Windows as if it belonged to the original press.
+            self.local_down[i] &= down;
         }
     }
 
@@ -183,6 +186,24 @@ mod tests {
             assert!(!keys.release_local(key));
         }
         assert_eq!(keys.modifiers(), Modifiers::default());
+    }
+
+    #[test]
+    fn a_missed_local_win_up_does_not_leak_the_next_remote_up() {
+        let mut keys = ShortcutKeys::default();
+        for key in [0x5b, 0xa0] {
+            keys.observe(key, true);
+            keys.deliver_local_down(key);
+        }
+        let mut raw = keys.clone();
+        raw.observe(0x5b, false);
+        keys.reconcile_physical(&raw);
+        assert!(keys.local_modifiers().shift);
+        assert!(!keys.local_modifiers().meta);
+        keys.observe(0x5b, true);
+        keys.observe(0x5b, false);
+        assert!(!keys.release_local(0x5b));
+        assert!(keys.release_local(0xa0));
     }
 
     #[test]

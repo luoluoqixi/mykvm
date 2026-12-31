@@ -187,8 +187,15 @@ impl MainView {
                 HookStatus::Recovering => (
                     Tag::warning(),
                     locale.label(
-                        "键盘钩子恢复中 · 请在本机按一下 Shift",
-                        "Recovering · Press Shift locally",
+                        "已退回本机 · 等待键盘回调",
+                        "Local · Awaiting keyboard callback",
+                    ),
+                ),
+                HookStatus::WinKeyUnverified => (
+                    Tag::warning(),
+                    locale.label(
+                        "Win 键回调缺失 · 暂勿使用",
+                        "Win key callback missing · Avoid Win",
                     ),
                 ),
                 HookStatus::MonitorUnavailable => (
@@ -240,6 +247,8 @@ mod tests {
         assert_eq!(Route::controller(true, "ready", status), Route::Remote);
         status.hook = HookStatus::Recovering;
         assert_eq!(Route::controller(true, "ready", status), Route::Local);
+        status.hook = HookStatus::WinKeyUnverified;
+        assert_eq!(Route::controller(true, "ready", status), Route::Remote);
         status.hook = HookStatus::Verified(1);
         assert_eq!(Route::controller(true, "paused", status), Route::Remote);
         status.remote = false;

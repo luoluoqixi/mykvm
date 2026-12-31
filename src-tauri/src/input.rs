@@ -1616,6 +1616,11 @@ fn start_platform_capture(
             keyboard_recovering: AtomicBool::new(false),
             keyboard_recoveries: std::sync::atomic::AtomicU32::new(0),
             keyboard_monitor_ready: AtomicBool::new(false),
+            win_hook_ticks: Default::default(),
+            win_key_missing: AtomicBool::new(false),
+            injected_hook_tick: Default::default(),
+            foreign_owner_tick: Default::default(),
+            keyboard_callback_max_ms: Default::default(),
             keyboard_hook_tick: std::sync::atomic::AtomicU32::new(0),
             keyboard_thread_id: idle_capture.as_ref().map(|capture| capture.owner())
                 .unwrap_or_else(|| Arc::new(std::sync::atomic::AtomicU32::new(0))),
@@ -1684,7 +1689,8 @@ fn start_platform_capture(
         let mut hook_watchdog = WindowsHookWatchdog::default();
         let mut keyboard_watchdog = crate::windows_keyboard_monitor::KeyboardHookWatchdog::default();
         let mut keyboard_monitor = crate::windows_keyboard_monitor::KeyboardMonitor::new(Arc::clone(&context.raw_keyboard_tick), Arc::clone(&context.shortcut_keys));
-        let mut last_keyboard_reinstall: Option<Instant> = None;
+        let mut reconciled_raw = None;
+        let mut win_health = crate::windows_keyboard_monitor::WinKeyHealth::default();
         let mut keyboard_recovery = crate::windows_keyboard_monitor::KeyboardCaptureRecovery::default();
         let mut last_monitor_attempt = Instant::now();
         context.keyboard_monitor_ready.store(keyboard_monitor.is_some(), Ordering::Relaxed);
@@ -1743,6 +1749,8 @@ fn start_platform_capture(
                     context.raw_keyboard_tick.store(0, Ordering::Relaxed);
                     keyboard_watchdog.reset(0);
                     keyboard_recovery.reset();
+                    win_health.reset([0; 4]);
+                    context.win_key_missing.store(false, Ordering::Relaxed);
                     capture_suspended = true;
                 }
             } else if capture_suspended && last_capture_resume.elapsed() >= Duration::from_millis(500) {
@@ -1810,38 +1818,71 @@ fn start_platform_capture(
                     } else { context.local_capture_hold.store(false, Ordering::Relaxed); }
                 }
             }
-            let keyboard_tick = context.keyboard_hook_tick.load(Ordering::Relaxed);
+            let now = Instant::now();
             let raw_tick = context.raw_keyboard_tick.load(Ordering::Relaxed);
-            if keyboard_tick != 0 && context.keyboard_recovering.swap(false, Ordering::Relaxed) {
-                keyboard_recovery.callbacks_resumed(keyboard_tick);
-                context.keyboard_recoveries.fetch_add(1, Ordering::Relaxed);
-                log::info!("keyboard callbacks resumed on thread {}", context.keyboard_thread_id.load(Ordering::Relaxed));
-            }
-            // Keep evidence across an edge crossing, including a missed first key.
+            let keyboard_tick = context.keyboard_hook_tick.load(Ordering::Relaxed);
+            let win_raw = keyboard_monitor.as_ref().map(|m| m.win_ticks()).unwrap_or_default();
             if !cached_windows_input_desktop_is_default() {
                 keyboard_watchdog.reset(raw_tick);
-            } else if keyboard_watchdog.observe(keyboard_tick, raw_tick, Instant::now())
-                && last_keyboard_reinstall.is_none_or(|at| at.elapsed() >= Duration::from_millis(250))
-            {
-                last_keyboard_reinstall = Some(Instant::now());
-                begin_windows_keyboard_recovery(&context);
-                if let Some(monitor) = &keyboard_monitor { monitor.reconcile_physical_keys(); }
-                keyboard_on_owner_thread |= keyboard_recovery.next_rebuild_on_owner_thread();
-                log::warn!("keyboard input arrived without a keyboard callback; rebuilding capture (owner_thread={keyboard_on_owner_thread}, keyboard_tick={keyboard_tick}, raw_keyboard_tick={raw_tick})");
-                drop(keyboard_capture.take());
-                keyboard_capture = start_windows_keyboard_capture(&context, keyboard_on_owner_thread)
-                    .map_err(|error| log::error!("{error}")).ok();
-                if keyboard_capture.is_none() {
-                    release_windows_remote_control(&context, false);
-                    unsafe { let _ = UnhookWindowsHookEx(mouse_hook); }
-                    mouse_hook = std::ptr::null_mut();
-                    keyboard_monitor = None;
-                    crate::input_guard::set_capture_available(&context.input_guard, false);
-                    capture_suspended = true;
-                    continue;
+                win_health.reset(win_raw);
+                context.win_key_missing.store(false, Ordering::Relaxed);
+            } else {
+                use crate::windows_keyboard_monitor::KeyboardHookWatchdog;
+                let win_hooks = context.win_hook_ticks.each_ref().map(|t| t.load(Ordering::Relaxed));
+                let win_missing = win_health.observe(win_hooks, win_raw, now);
+                let was_missing = context.win_key_missing.swap(win_missing, Ordering::Relaxed);
+                if win_missing != was_missing {
+                    log::info!("Windows modifier callback gap={win_missing}, remote={}", context.remote_active.load(Ordering::Relaxed));
                 }
-                keyboard_recovery.await_callbacks();
-                keyboard_watchdog.reset(raw_tick);
+                // Never accept an old callback while newer input is still unmatched.
+                let missed = keyboard_watchdog.observe(keyboard_tick, raw_tick, now);
+                if win_missing && !missed && context.remote_active.load(Ordering::Relaxed) {
+                    let lost = win_health.take_lost_releases(win_hooks, now);
+                    if lost.iter().any(|lost| *lost) && context.pressed_keys.lock().is_ok_and(|held| {
+                        (lost[0] && held.contains(&0x5b)) || (lost[1] && held.contains(&0x5c))
+                    }) {
+                        log::warn!("missing Windows modifier release; releasing remote inputs");
+                        release_windows_remote_control(&context, false);
+                    }
+                }
+                if missed && !context.keyboard_recovering.load(Ordering::Relaxed) {
+                    let remote = context.remote_active.load(Ordering::Relaxed);
+                    let injected = context.injected_hook_tick.load(Ordering::Relaxed);
+                    let foreign = context.foreign_owner_tick.load(Ordering::Relaxed);
+                    let callback_max_ms = context.keyboard_callback_max_ms.swap(0, Ordering::Relaxed);
+                    begin_windows_keyboard_recovery(&context);
+                    log::warn!("physical keyboard callback gap (remote={remote}, win_gap={win_missing}, owner_thread={keyboard_on_owner_thread}, keyboard_tick={keyboard_tick}, raw_keyboard_tick={raw_tick}, injected_tick={injected}, wrong_owner_tick={foreign}, max_callback_ms={callback_max_ms})");
+                }
+                if missed && reconciled_raw != Some(raw_tick) {
+                    reconciled_raw = Some(raw_tick);
+                    if let Some(monitor) = &keyboard_monitor { monitor.reconcile_physical_keys(); }
+                }
+                // A callback may have arrived while returning control locally.
+                let latest = context.keyboard_hook_tick.load(Ordering::Relaxed);
+                if context.keyboard_recovering.load(Ordering::Relaxed)
+                    && KeyboardHookWatchdog::verified(latest, raw_tick)
+                {
+                    keyboard_recovery.callbacks_resumed();
+                    context.keyboard_recoveries.fetch_add(1, Ordering::Relaxed);
+                    context.keyboard_recovering.store(false, Ordering::Relaxed);
+                    log::info!("physical keyboard callbacks resumed (win_gap={win_missing})");
+                } else if missed && keyboard_recovery.rebuild_due(now) {
+                    keyboard_on_owner_thread = keyboard_recovery.use_owner_thread();
+                    log::warn!("rebuilding keyboard capture (owner_thread={keyboard_on_owner_thread}, win_gap={win_missing})");
+                    drop(keyboard_capture.take());
+                    keyboard_capture = start_windows_keyboard_capture(&context, keyboard_on_owner_thread)
+                        .map_err(|error| log::error!("{error}")).ok();
+                    if keyboard_capture.is_none() {
+                        release_windows_remote_control(&context, false);
+                        unsafe { let _ = UnhookWindowsHookEx(mouse_hook); }
+                        mouse_hook = std::ptr::null_mut();
+                        keyboard_monitor = None;
+                        crate::input_guard::set_capture_available(&context.input_guard, false);
+                        capture_suspended = true;
+                        continue;
+                    }
+                    keyboard_watchdog.reset(raw_tick);
+                }
             }
             if last_hook_check.elapsed() >= Duration::from_secs(1) {
                 last_hook_check = Instant::now();
@@ -1885,7 +1926,7 @@ fn start_platform_capture(
                         capture_suspended = true;
                         continue;
                     }
-                    keyboard_recovery.await_callbacks();
+                    keyboard_recovery.reset();
                     // Wait for a fresh hook event before judging again.
                     LAST_HOOK_EVENT_TICK.store(0, Ordering::Relaxed);
                     hook_watchdog = WindowsHookWatchdog::default();
@@ -3713,6 +3754,11 @@ struct WindowsCaptureContext {
     keyboard_recovering: AtomicBool,
     keyboard_recoveries: std::sync::atomic::AtomicU32,
     keyboard_monitor_ready: AtomicBool,
+    win_hook_ticks: [std::sync::atomic::AtomicU32; 4],
+    win_key_missing: AtomicBool,
+    injected_hook_tick: std::sync::atomic::AtomicU32,
+    foreign_owner_tick: std::sync::atomic::AtomicU32,
+    keyboard_callback_max_ms: std::sync::atomic::AtomicU32,
     keyboard_hook_tick: std::sync::atomic::AtomicU32,
     keyboard_thread_id: Arc<std::sync::atomic::AtomicU32>,
     capture_thread_id: u32,
@@ -4332,6 +4378,24 @@ unsafe extern "system" fn windows_mouse_proc(code: i32, wparam: usize, lparam: i
 }
 
 #[cfg(target_os = "windows")]
+struct KeyboardCallbackTimer<'a> {
+    start: Instant,
+    max_ms: &'a std::sync::atomic::AtomicU32,
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for KeyboardCallbackTimer<'_> {
+    fn drop(&mut self) {
+        // Includes time waiting for other hooks when we pass input through.
+        // Never perform logging or I/O in this timing path.
+        let elapsed = self.start.elapsed().as_millis().min(u32::MAX as u128) as u32;
+        if elapsed > 0 {
+            self.max_ms.fetch_max(elapsed, Ordering::Relaxed);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
 unsafe extern "system" fn windows_keyboard_proc(code: i32, wparam: usize, lparam: isize) -> isize {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, KBDLLHOOKSTRUCT, LLKHF_INJECTED, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN,
@@ -4346,8 +4410,10 @@ unsafe extern "system" fn windows_keyboard_proc(code: i32, wparam: usize, lparam
         return next();
     };
     let Some(receipt_tick) = windows_hook_receipt(context.keyboard_thread_id.load(Ordering::Relaxed)) else {
+        context.foreign_owner_tick.store(unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount() }, Ordering::Relaxed);
         return next();
     };
+    let _timer = KeyboardCallbackTimer { start: Instant::now(), max_ms: &context.keyboard_callback_max_ms };
     // Synthetic logical ups must never change our record of the physical keys.
     if event.dwExtraInfo == crate::windows_input::KEYBOARD_INPUT_MARKER {
         return next();
@@ -4356,11 +4422,18 @@ unsafe extern "system" fn windows_keyboard_proc(code: i32, wparam: usize, lparam
     if !matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP) {
         return next();
     }
-    if event.flags & LLKHF_INJECTED == 0 {
-        context.keyboard_hook_tick.store(receipt_tick, Ordering::Relaxed);
-    }
     let key_code = event.vkCode as u16;
     let down = matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN);
+    if event.flags & LLKHF_INJECTED == 0 {
+        // Compare the input timestamps, not when a busy worker serviced them.
+        let tick = if event.time == 0 { receipt_tick } else { event.time };
+        if let Some(slot) = crate::windows_keyboard_monitor::win_slot(key_code, down) {
+            context.win_hook_ticks[slot].store(tick, Ordering::Relaxed);
+        }
+        context.keyboard_hook_tick.store(tick, Ordering::Relaxed);
+    } else {
+        context.injected_hook_tick.store(receipt_tick, Ordering::Relaxed);
+    }
     let (modifiers, local_modifiers, consumed, local_up) = {
         let Ok(mut keys) = context.shortcut_keys.lock() else {
             return next();
@@ -4544,7 +4617,6 @@ fn release_forwarded_keys_windows(context: &WindowsCaptureContext, target: &Inpu
 #[cfg(target_os = "windows")]
 fn begin_windows_keyboard_recovery(context: &WindowsCaptureContext) {
     context.keyboard_recovering.store(true, Ordering::Relaxed);
-    context.keyboard_hook_tick.store(0, Ordering::Relaxed);
     if let Ok(mut target) = context.pending_drag_cross.lock() { *target = None; }
     if let Ok(mut since) = context.drag_arm_since.lock() { *since = None; }
     crate::windows_drop_catcher::disarm();
