@@ -90,6 +90,7 @@ export interface LayoutState {
   themeMode: ThemeMode
   updateChannel: UpdateChannel
   performanceMonitor: boolean
+  mouseMoveRateHz: number
   transportPortMode: TransportPortMode
   transportPort: number
   quicPort: number

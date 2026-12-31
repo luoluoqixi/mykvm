@@ -307,6 +307,8 @@ struct LayoutState {
     update_channel: updates::UpdateChannel,
     #[serde(default = "default_performance_monitor")]
     performance_monitor: bool,
+    #[serde(default)]
+    mouse_move_rate_hz: input::MouseMoveRate,
     #[serde(default = "default_transport_port_mode")]
     transport_port_mode: String,
     #[serde(default = "default_transport_port")]
@@ -757,6 +759,7 @@ impl AppRuntime {
         let disk_layout = normalize_saved_layout(saved_layout, native_layout);
         let merged = if let Ok(mut current) = self.layout.lock() {
             *current = merge_disk_layout_into_runtime(disk_layout, &current);
+            input::set_mouse_move_rate(current.mouse_move_rate_hz);
             true
         } else {
             false
@@ -1551,6 +1554,7 @@ fn save_layout(
         validate_shared_hotkeys(&saved_layout)?;
         write_layout_to_disk(&state.config_path, &saved_layout)?;
         *stored_layout = saved_layout.clone();
+        input::set_mouse_move_rate(saved_layout.mouse_move_rate_hz);
         (previous_layout, saved_layout)
     };
 
@@ -5379,6 +5383,7 @@ fn detect_local_layout(app: &AppHandle) -> LayoutState {
         theme_mode: default_theme_mode(),
         update_channel: Default::default(),
         performance_monitor: default_performance_monitor(),
+        mouse_move_rate_hz: Default::default(),
         transport_port_mode: default_transport_port_mode(),
         transport_port,
         quic_port,
@@ -5430,6 +5435,7 @@ fn detect_fallback_layout() -> LayoutState {
         theme_mode: default_theme_mode(),
         update_channel: Default::default(),
         performance_monitor: default_performance_monitor(),
+        mouse_move_rate_hz: Default::default(),
         transport_port_mode: default_transport_port_mode(),
         transport_port: default_transport_port(),
         quic_port: preferred_quic_port(default_transport_port()),
@@ -5744,6 +5750,7 @@ fn normalize_saved_layout(saved_layout: LayoutState, detected_layout: LayoutStat
         theme_mode: normalize_theme_mode(&saved_layout.theme_mode),
         update_channel: saved_layout.update_channel,
         performance_monitor: saved_layout.performance_monitor,
+        mouse_move_rate_hz: saved_layout.mouse_move_rate_hz,
         transport_port_mode: normalize_transport_port_mode(&saved_layout.transport_port_mode),
         transport_port,
         quic_port: normalize_quic_port(transport_port, saved_layout.quic_port),
@@ -10209,6 +10216,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mouse_move_rate_defaults_and_survives_layout_reload_without_restart() {
+        let mut json = serde_json::to_value(test_layout()).unwrap();
+        json.as_object_mut().unwrap().remove("mouseMoveRateHz");
+        let legacy: LayoutState = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(legacy.mouse_move_rate_hz.hz(), 125);
+        for (requested, expected) in [
+            (125, 125), (250, 250), (500, 500), (1000, 1000), (0, 125), (333, 125),
+        ] {
+            json["mouseMoveRateHz"] = requested.into();
+            let saved: LayoutState = serde_json::from_value(json.clone()).unwrap();
+            assert!(!runtime_relevant_layout_changed(&legacy, &saved));
+            let restored = normalize_saved_layout(saved, test_layout());
+            assert_eq!(restored.mouse_move_rate_hz.hz(), expected);
+            assert_eq!(serde_json::to_value(restored).unwrap()["mouseMoveRateHz"], expected);
+        }
+    }
+
+    #[test]
     fn legacy_layout_defaults_scroll_direction_and_saved_inversion_survives_reload() {
         let mut legacy = serde_json::to_value(test_layout()).unwrap();
         for device in legacy["devices"].as_array_mut().unwrap() {
@@ -10528,6 +10553,7 @@ mod tests {
             theme_mode: "system".into(),
             update_channel: updates::UpdateChannel::Stable,
             performance_monitor: false,
+            mouse_move_rate_hz: Default::default(),
             transport_port_mode: "auto".into(),
             transport_port: 49152,
             quic_port: 49153,

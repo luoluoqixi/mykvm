@@ -131,6 +131,7 @@ export const TEXT = {
       fileTransfer: "文件传输 (bate)",
       fileTransferCopy:
         "拖放文件或文件夹到另一台设备。",
+      mouseMoveRate: "鼠标发送频率上限",
       lockSync: "锁屏同步",
       lockSyncCopy:
         "本机锁屏时同步锁定客户端，解锁各自操作。",
@@ -383,6 +384,7 @@ export const TEXT = {
       fileTransfer: "File Transfer (bate)",
       fileTransferCopy:
         "Drag files or folders to another device.",
+      mouseMoveRate: "Mouse send rate limit",
       lockSync: "Lock sync",
       lockSyncCopy:
         "Lock clients with this computer; unlock each separately.",

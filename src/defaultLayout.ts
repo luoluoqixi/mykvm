@@ -27,6 +27,7 @@ export const defaultLayout: LayoutState = {
   themeMode: 'system',
   updateChannel: 'stable',
   performanceMonitor: false,
+  mouseMoveRateHz: 125,
   transportPortMode: 'auto',
   transportPort: 47833,
   quicPort: 47834,

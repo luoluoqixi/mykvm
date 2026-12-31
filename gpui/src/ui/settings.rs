@@ -1,8 +1,27 @@
 use super::*;
-use gpui_kit::component::{Theme, ThemeMode};
+use crate::input::MouseMoveRate;
+use gpui_kit::component::{
+    searchable_list::SearchableListItem,
+    select::{Select, SelectEvent, SelectState},
+    IndexPath, Theme, ThemeMode,
+};
+
+impl SearchableListItem for MouseMoveRate {
+    type Value = Self;
+
+    fn title(&self) -> SharedString {
+        format!("{} Hz", self.hz()).into()
+    }
+
+    fn value(&self) -> &Self {
+        self
+    }
+}
 
 pub(super) struct SettingsState {
     port: Entity<InputState>,
+    mouse_rate: Entity<SelectState<Vec<MouseMoveRate>>>,
+    _mouse_rate_subscription: Subscription,
     shortcuts: [Entity<InputState>; 5],
     startup: Result<bool, String>,
     performance: Option<Performance>,
@@ -23,7 +42,23 @@ impl SettingsState {
                 input
             })
         };
+        let rates = MouseMoveRate::OPTIONS.to_vec();
+        let selected = rates
+            .iter()
+            .position(|rate| *rate == layout.mouse_move_rate_hz)
+            .map(IndexPath::new);
+        let mouse_rate = cx.new(|cx| SelectState::new(rates, selected, window, cx));
+        let subscription = cx.subscribe(&mouse_rate, |view, _, event, cx| {
+            if let SelectEvent::Confirm(Some(rate)) = event {
+                let rate = *rate;
+                if view.snapshot.layout.mouse_move_rate_hz != rate {
+                    view.edit_layout(move |layout| layout.mouse_move_rate_hz = rate, cx);
+                }
+            }
+        });
         Self {
+            mouse_rate,
+            _mouse_rate_subscription: subscription,
             port: input(&layout.transport_port.to_string(), window, cx),
             shortcuts: shortcut_values(layout).map(|value| input(value, window, cx)),
             startup: if app.is_preview() {
@@ -34,6 +69,28 @@ impl SettingsState {
             performance: None,
             input_rate: None,
         }
+    }
+
+    pub(super) fn sync_mouse_rate(&self, rate: MouseMoveRate, window: &mut Window, cx: &mut App) {
+        if self.mouse_rate.read(cx).selected_value() != Some(&rate) {
+            self.mouse_rate.update(cx, |state, cx| {
+                state.set_selected_value(&rate, window, cx);
+            });
+        }
+    }
+
+    pub(super) fn mouse_rate_row(&self, locale: Locale, busy: bool) -> Div {
+        let label = locale.label("鼠标发送频率上限", "Mouse send rate limit");
+        setting_row(
+            label,
+            div().w(rems(9.)).child(
+                Select::new(&self.mouse_rate)
+                    .id("mouse-move-rate")
+                    .accessibility_label(label)
+                    .small()
+                    .disabled(busy),
+            ),
+        )
     }
 
     pub(super) fn record_performance(&mut self, sample: Option<Performance>) {

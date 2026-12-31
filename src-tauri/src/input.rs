@@ -43,11 +43,59 @@ const RETURN_EDGE_INSET: f64 = 0.0;
 // After returning to local, refuse to cross back into the remote for this long.
 // Lets a fast back-flick settle at the edge without bouncing into the remote.
 const RETURN_COOLDOWN_MS: u64 = 150;
-const MOUSE_MOVE_SEND_INTERVAL_MS: u64 = 8;
-const DRAG_MOVE_SEND_INTERVAL_MS: u64 = 8;
-// Keep the 8 ms phase when a hardware callback arrives slightly early/late.
-// This is a scheduling tolerance, not a sleep or an input buffer.
-const MOUSE_MOVE_PACING_TOLERANCE: Duration = Duration::from_micros(500);
+
+/// Local controller preference. Ordinary movement, dragging and the final
+/// pending position all share the same clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "u16", into = "u16")]
+pub(crate) struct MouseMoveRate(u16);
+
+impl MouseMoveRate {
+    pub(crate) const OPTIONS: [Self; 4] = [Self(125), Self(250), Self(500), Self(1000)];
+
+    pub(crate) fn hz(self) -> u16 {
+        self.0
+    }
+
+    const fn interval_us(self) -> u64 {
+        1_000_000 / self.0 as u64
+    }
+}
+
+impl Default for MouseMoveRate {
+    fn default() -> Self {
+        Self::OPTIONS[0]
+    }
+}
+
+impl From<u16> for MouseMoveRate {
+    fn from(hz: u16) -> Self {
+        Self::OPTIONS
+            .into_iter()
+            .find(|rate| rate.hz() == hz)
+            .unwrap_or_default()
+    }
+}
+
+impl From<MouseMoveRate> for u16 {
+    fn from(rate: MouseMoveRate) -> Self {
+        rate.hz()
+    }
+}
+
+// Never take the layout lock in a native mouse callback.
+static MOUSE_MOVE_INTERVAL_US: AtomicU64 = AtomicU64::new(MouseMoveRate::OPTIONS[0].interval_us());
+
+pub(crate) fn set_mouse_move_rate(rate: MouseMoveRate) {
+    MOUSE_MOVE_INTERVAL_US.store(rate.interval_us(), Ordering::Relaxed);
+}
+
+fn mouse_move_tolerance(interval: Duration) -> Duration {
+    // Keep the original 125 Hz jitter allowance, but never allow adjacent
+    // sends closer than half a tick even at 1000 Hz.
+    Duration::from_micros(500).min(interval / 4)
+}
+
 #[cfg(target_os = "macos")]
 const MACOS_IDLE_CAPTURE_LOOP_MS: u64 = 100;
 #[cfg(target_os = "macos")]
@@ -1078,6 +1126,7 @@ pub fn start_input_runtime(
     switch_request: Arc<Mutex<Option<SwitchDirection>>>,
     input_guard: crate::input_guard::SharedGuard,
 ) -> (NativeStageStatus, NativeStageStatus) {
+    set_mouse_move_rate(layout.mouse_move_rate_hz);
     let inject_status = input_receive_status(&layout, true);
     if layout.input_mode == "receive" {
         remote_active.store(false, Ordering::Relaxed);
@@ -1456,7 +1505,6 @@ fn start_platform_capture(
                 flush_pending_mouse_move(
                     &context.move_pending,
                     &context.last_mouse_move_sent,
-                    &context.remote_button_mask,
                     &context.active,
                     &context.quic_transport,
                     &context.layout_state,
@@ -1863,7 +1911,6 @@ fn start_platform_capture(
                 flush_pending_mouse_move(
                     &context.move_pending,
                     &context.last_mouse_move_sent,
-                    &context.remote_button_mask,
                     &context.active,
                     &context.quic_transport,
                     &context.layout_state,
@@ -3655,38 +3702,33 @@ fn remote_target_for_input(active: &Mutex<Option<ActiveTarget>>, remote_active: 
     active.lock().ok().and_then(|active| active.clone())
 }
 
-fn should_send_mouse_move(last_tick: &Mutex<Option<Instant>>, dragging: bool) -> bool {
+fn should_send_mouse_move(last_tick: &Mutex<Option<Instant>>) -> bool {
     let Ok(mut last_tick) = last_tick.lock() else {
         return true;
     };
-    mouse_move_send_due(&mut last_tick, Instant::now(), dragging)
+    let interval = Duration::from_micros(MOUSE_MOVE_INTERVAL_US.load(Ordering::Relaxed));
+    mouse_move_send_due(&mut last_tick, Instant::now(), interval)
 }
 
 // From PR #22: pace on a schedule instead of "time since the last send".
-fn mouse_move_send_due(last_tick: &mut Option<Instant>, now: Instant, dragging: bool) -> bool {
-    let interval = Duration::from_millis(if dragging {
-        DRAG_MOVE_SEND_INTERVAL_MS
-    } else {
-        MOUSE_MOVE_SEND_INTERVAL_MS
-    });
+fn mouse_move_send_due(last_tick: &mut Option<Instant>, now: Instant, interval: Duration) -> bool {
+    let tolerance = mouse_move_tolerance(interval);
     let Some(previous_tick) = *last_tick else {
         *last_tick = Some(now);
         return true;
     };
     let next_tick = previous_tick + interval;
-    if now + MOUSE_MOVE_PACING_TOLERANCE < next_tick {
+    if now + tolerance < next_tick {
         return false;
     }
 
     // Advance the scheduled tick, not the callback timestamp: resetting to
     // `now` on every send can turn a jittery 125 Hz source into ~62.5 Hz.
-    // Keep at most 0.5 ms of phase debt, so late callbacks cannot accumulate
-    // catch-up credit. Consecutive sends stay at least interval - 1 ms apart,
-    // and the aggregate rate remains bounded by the original 8 ms cadence.
+    // Bound phase debt so late callbacks cannot accumulate catch-up credit.
     *last_tick = Some(if now.saturating_duration_since(next_tick) >= interval {
         now // Resume immediately after idle, without replaying missed ticks.
     } else {
-        next_tick.max(now.checked_sub(MOUSE_MOVE_PACING_TOLERANCE).unwrap_or(now))
+        next_tick.max(now.checked_sub(tolerance).unwrap_or(now))
     });
     true
 }
@@ -3701,10 +3743,6 @@ fn reset_mouse_move_timer(last_sent: &Mutex<Option<Instant>>) {
     if let Ok(mut last_sent) = last_sent.lock() {
         *last_sent = None;
     }
-}
-
-fn remote_button_is_down(mask: &AtomicU64) -> bool {
-    mask.load(Ordering::Relaxed) != 0
 }
 
 fn update_remote_button_mask(mask: &AtomicU64, button: MouseButton, down: bool) {
@@ -4757,8 +4795,7 @@ fn handle_windows_mouse_move(context: &WindowsCaptureContext, x: f64, y: f64, in
         active_target.y = active_target
             .y
             .clamp(0.0, (active_target.current_screen.height - 1) as f64);
-        let dragging = remote_button_is_down(&context.remote_button_mask);
-        let due = should_send_mouse_move(&context.last_mouse_move_sent, dragging);
+        let due = should_send_mouse_move(&context.last_mouse_move_sent);
         context.move_pending.store(!due, Ordering::Relaxed);
         if due
             && !send_remote_mouse_move(
@@ -5534,8 +5571,7 @@ fn handle_macos_mouse_move(
             // is paced out, retain the accumulated remote position and send it
             // once the anchor has been restored instead of moving both cursors.
             let cursor_ready = repin_macos_cursor_if_drifted(context, location);
-            let dragging = remote_button_is_down(&context.remote_button_mask);
-            let due = cursor_ready && should_send_mouse_move(&context.last_mouse_move_sent, dragging);
+            let due = cursor_ready && should_send_mouse_move(&context.last_mouse_move_sent);
             context.move_pending.store(!due, Ordering::Relaxed);
             if due
                 && !send_remote_mouse_move(
@@ -6722,14 +6758,13 @@ fn local_hotkey_return_point(active: &ActiveTarget) -> (f64, f64) {
 fn flush_pending_mouse_move(
     move_pending: &AtomicBool,
     last_mouse_move_sent: &Mutex<Option<Instant>>,
-    remote_button_mask: &AtomicU64,
     active: &Mutex<Option<ActiveTarget>>,
     quic_transport: &quic_transport::TransportHandle,
     layout_state: &Arc<Mutex<LayoutState>>,
     input_events: &Arc<AtomicU64>,
 ) {
     if !move_pending.load(Ordering::Relaxed)
-        || !should_send_mouse_move(last_mouse_move_sent, remote_button_is_down(remote_button_mask))
+        || !should_send_mouse_move(last_mouse_move_sent)
     {
         return;
     }
@@ -9664,59 +9699,76 @@ mod tests {
     }
 
     #[test]
-    fn mouse_motion_can_send_at_125_hz_without_bypassing_the_rate_limit() {
+    fn mouse_motion_tracks_each_configured_rate() {
         let start = Instant::now();
-        for dragging in [false, true] {
+        for rate in MouseMoveRate::OPTIONS {
             let mut last_tick = None;
-            let mut sent_at = Vec::new();
-            // A 1 kHz source must not flood the network: only the initial
-            // sample and each subsequent 8 ms sample may be transmitted.
-            for ms in 0..=24 {
+            let interval = Duration::from_micros(rate.interval_us());
+            for ms in 0..=1000 {
                 let now = start + Duration::from_millis(ms);
-                if mouse_move_send_due(&mut last_tick, now, dragging) {
-                    sent_at.push(ms);
-                }
+                let due = mouse_move_send_due(&mut last_tick, now, interval);
+                assert_eq!(due, ms % (1000 / u64::from(rate.hz())) == 0, "{} Hz at {ms} ms", rate.hz());
             }
-            assert_eq!(sent_at, vec![0, 8, 16, 24]);
         }
     }
 
     #[test]
-    fn mouse_motion_keeps_125_hz_cadence_with_polling_jitter() {
+    fn mouse_motion_changes_rate_during_a_gesture_without_a_burst() {
         let start = Instant::now();
-        for dragging in [false, true] {
+        let mut tick = Some(start);
+        let mut due = |ms, interval_ms| {
+            mouse_move_send_due(
+                &mut tick,
+                start + Duration::from_millis(ms),
+                Duration::from_millis(interval_ms),
+            )
+        };
+        assert!(!due(1, 8));
+        assert!(due(1, 1));
+        assert!(!due(1, 1));
+        assert!(!due(8, 8));
+        assert!(due(9, 8));
+    }
+
+    #[test]
+    fn mouse_motion_keeps_cadence_with_polling_jitter() {
+        let start = Instant::now();
+        for rate in MouseMoveRate::OPTIONS {
+            let interval = Duration::from_micros(rate.interval_us());
             let mut last_tick = None;
             let mut sent = 0;
-            // Alternating 7.7/8.3 ms callbacks still represent a 125 Hz
+            // Alternating early and on-time callbacks represent a steady
             // mouse. A strict elapsed-since-last-send gate loses half of them.
             for sample in 0..=125 {
-                let micros = sample * 8_000 - (sample % 2) * 300;
+                let jitter = if rate.hz() == 1000 { 200 } else { 300 };
+                let micros = sample * rate.interval_us() - (sample % 2) * jitter;
                 if mouse_move_send_due(
                     &mut last_tick,
                     start + Duration::from_micros(micros),
-                    dragging,
+                    interval,
                 ) {
                     sent += 1;
                 }
             }
             assert_eq!(
                 sent, 126,
-                "125 Hz polling jitter must not halve the cadence"
+                "polling jitter must not halve the cadence"
             );
         }
     }
 
     #[test]
-    fn mouse_motion_keeps_near_125_hz_cadence_without_phase_drift() {
+    fn mouse_motion_keeps_cadence_without_phase_drift() {
         let start = Instant::now();
-        for dragging in [false, true] {
+        for rate in MouseMoveRate::OPTIONS {
+            let interval = Duration::from_micros(rate.interval_us());
             let mut last_tick = None;
             let mut sent = 0;
             for sample in 0..=1_250 {
                 if mouse_move_send_due(
                     &mut last_tick,
-                    start + Duration::from_micros(sample * 7_999),
-                    dragging,
+                    start + Duration::from_micros(sample * (rate.interval_us() - 1)),
+                    interval,
                 ) {
                     sent += 1;
                 }
@@ -9728,17 +9780,18 @@ mod tests {
     #[test]
     fn mouse_motion_bounds_spacing_and_rate_with_irregular_callbacks() {
         let start = Instant::now();
-        let interval_us = MOUSE_MOVE_SEND_INTERVAL_MS * 1_000;
-        let tolerance_us = MOUSE_MOVE_PACING_TOLERANCE.as_micros() as u64;
-        for dragging in [false, true] {
+        for rate in MouseMoveRate::OPTIONS {
+            let interval = Duration::from_micros(rate.interval_us());
             let mut last_tick = None;
+            let interval_us = rate.interval_us();
+            let tolerance_us = mouse_move_tolerance(interval).as_micros() as u64;
             let mut previous_send = None;
             let mut sent = 0;
             let mut micros = 0;
             let mut random = 47_834_u64;
             for _ in 0..100_000 {
                 let now = start + Duration::from_micros(micros);
-                if mouse_move_send_due(&mut last_tick, now, dragging) {
+                if mouse_move_send_due(&mut last_tick, now, interval) {
                     if let Some(previous) = previous_send {
                         assert!(micros - previous >= interval_us - 2 * tolerance_us);
                     }
@@ -9746,7 +9799,7 @@ mod tests {
                     sent += 1;
                     assert!(sent <= 1 + (micros + tolerance_us) / interval_us);
                     // Multiple callbacks with the same timestamp cannot burst.
-                    assert!(!mouse_move_send_due(&mut last_tick, now, dragging));
+                    assert!(!mouse_move_send_due(&mut last_tick, now, interval));
                 }
                 random = random
                     .wrapping_mul(6_364_136_223_846_793_005)
@@ -9759,24 +9812,25 @@ mod tests {
     #[test]
     fn mouse_motion_resumes_after_idle_without_catch_up_credit() {
         let start = Instant::now();
-        for dragging in [false, true] {
+        for rate in MouseMoveRate::OPTIONS {
+            let interval = Duration::from_micros(rate.interval_us());
             let mut last_tick = None;
-            assert!(mouse_move_send_due(&mut last_tick, start, dragging));
+            assert!(mouse_move_send_due(&mut last_tick, start, interval));
             let resumed = start + Duration::from_secs(1);
-            assert!(mouse_move_send_due(&mut last_tick, resumed, dragging));
+            assert!(mouse_move_send_due(&mut last_tick, resumed, interval));
             assert_eq!(last_tick, Some(resumed));
             // No old ticks may be replayed while the next interval is pending.
-            for micros in 0..7_500 {
+            for micros in 0..(rate.interval_us() - mouse_move_tolerance(interval).as_micros() as u64) {
                 assert!(!mouse_move_send_due(
                     &mut last_tick,
                     resumed + Duration::from_micros(micros),
-                    dragging,
+                    interval,
                 ));
             }
             assert!(mouse_move_send_due(
                 &mut last_tick,
-                resumed + Duration::from_millis(8),
-                dragging,
+                resumed + interval,
+                interval,
             ));
         }
     }
@@ -9790,19 +9844,20 @@ mod tests {
         let mut tick = last_tick.lock().expect("mouse pacing lock");
         let forced = tick.expect("forced position should reset the phase");
         assert!((before..=after).contains(&forced));
-        for dragging in [false, true] {
-            assert!(!mouse_move_send_due(&mut tick, forced, dragging));
+        for rate in MouseMoveRate::OPTIONS {
+            let interval = Duration::from_micros(rate.interval_us());
+            assert!(!mouse_move_send_due(&mut tick, forced, interval));
             assert!(!mouse_move_send_due(
                 &mut tick,
-                forced + Duration::from_millis(7),
-                dragging,
+                forced + interval - mouse_move_tolerance(interval) - Duration::from_micros(1),
+                interval,
             ));
         }
         drop(tick);
         reset_mouse_move_timer(&last_tick);
         let mut tick = last_tick.lock().expect("mouse pacing lock");
         assert!(tick.is_none());
-        assert!(mouse_move_send_due(&mut tick, after, false));
+        assert!(mouse_move_send_due(&mut tick, after, Duration::from_millis(8)));
     }
 
     #[test]
@@ -10010,6 +10065,7 @@ mod tests {
             theme_mode: "system".into(),
             update_channel: crate::updates::UpdateChannel::Stable,
             performance_monitor: false,
+            mouse_move_rate_hz: Default::default(),
             transport_port_mode: "auto".into(),
             transport_port: 47833,
             quic_port: 47834,

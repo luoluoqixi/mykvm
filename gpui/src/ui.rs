@@ -146,6 +146,13 @@ impl MainView {
             if view
                 .update_in(cx, |view, window, cx| {
                     view.snapshot = snapshot;
+                    if view.busy.is_none() {
+                        view.settings.sync_mouse_rate(
+                            view.snapshot.layout.mouse_move_rate_hz,
+                            window,
+                            cx,
+                        );
+                    }
                     view.settings.record_performance(performance);
                     view.sync_pairing_dialog(window, cx);
                     cx.notify();
@@ -1042,6 +1049,11 @@ impl MainView {
                         this.edit_layout(move |layout| layout.lock_sync = enabled, cx);
                     })),
             ));
+        if server && cfg!(any(target_os = "windows", target_os = "macos")) {
+            sharing = sharing
+                .child(setting_separator(cx))
+                .child(self.settings.mouse_rate_row(locale, busy));
+        }
         if !server && !layout.paired_controllers.is_empty() {
             sharing = sharing.child(setting_separator(cx)).child(setting_row(
                 locale.label("已配对控制端", "Paired controllers"),

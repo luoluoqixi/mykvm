@@ -3032,6 +3032,24 @@ function App() {
                     </div>
                   </div>
                 ) : null}
+                {machineRole === "server" ? (
+                  <div className="settings-control-row">
+                    <span>{ui.settings.mouseMoveRate}</span>
+                    <select
+                      className="settings-number-input"
+                      aria-label={ui.settings.mouseMoveRate}
+                      value={layout.mouseMoveRateHz ?? 125}
+                      onChange={(event) => {
+                        const mouseMoveRateHz = Number(event.currentTarget.value);
+                        updateLayout((current) => ({ ...current, mouseMoveRateHz }));
+                      }}
+                    >
+                      {[125, 250, 500, 1000].map((hz) => (
+                        <option key={hz} value={hz}>{hz} Hz</option>
+                      ))}
+                    </select>
+                  </div>
+                ) : null}
                 {machineRole === "client" ? (
                   <div className="settings-control-row paired-controller-row">
                     <span className="paired-controller-label">
