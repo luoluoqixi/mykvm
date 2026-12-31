@@ -46,6 +46,85 @@ impl KeyboardCaptureRecovery {
     }
 }
 
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(crate) enum RecoveryAction {
+    Wait,
+    Verified,
+    RetryCrossing,
+    AutomaticRepair,
+}
+
+impl KeyboardCaptureRecovery {
+    /// Manual retry permits a new crossing only after successful installation.
+    /// A callback arriving during the local return always wins over a retry.
+    pub(crate) fn action(
+        &mut self,
+        now: Instant,
+        verified: bool,
+        manual: bool,
+        sustained: bool,
+    ) -> RecoveryAction {
+        if verified {
+            self.callbacks_resumed();
+            RecoveryAction::Verified
+        } else if manual {
+            RecoveryAction::RetryCrossing
+        } else if sustained && self.rebuild_due(now) {
+            RecoveryAction::AutomaticRepair
+        } else {
+            RecoveryAction::Wait
+        }
+    }
+}
+
+/// Count distinct physical presses across queue drains. Key-up, repeat and
+/// polling an unchanged WM_INPUT timestamp are not independent evidence.
+#[derive(Default)]
+pub(crate) struct KeyboardEvidence {
+    last_hook: u32,
+    baseline: u32,
+    last_count: u32,
+    since: Option<Instant>,
+}
+
+impl KeyboardEvidence {
+    pub(crate) fn reset(&mut self, hook: u32, count: u32) {
+        *self = Self {
+            last_hook: hook,
+            baseline: count,
+            last_count: count,
+            since: None,
+        };
+    }
+
+    pub(crate) fn clear_stale_hook(&mut self, tick: u32) {
+        if self.last_hook == tick {
+            self.last_hook = 0;
+        }
+    }
+
+    pub(crate) fn observe(&mut self, hook: u32, raw: u32, count: u32, now: Instant) -> bool {
+        if raw == 0 || KeyboardHookWatchdog::verified(hook, raw) {
+            self.reset(hook, count);
+            return false;
+        }
+        if hook != self.last_hook {
+            // A callback arrived in this batch, possibly followed by a miss.
+            // Do not attribute earlier presses to the new gap.
+            self.reset(hook, count);
+            return false;
+        }
+        if self.last_count != count {
+            self.last_count = count;
+            self.since.get_or_insert(now);
+        }
+        count.wrapping_sub(self.baseline) >= 2
+            && self
+                .since
+                .is_some_and(|at| now.saturating_duration_since(at) >= Duration::from_millis(350))
+    }
+}
+
 fn valid_raw_key(vk: u16, make_code: u16) -> bool {
     (1..0xff).contains(&vk) && make_code != 0xff
 }
@@ -163,6 +242,57 @@ mod platform {
         },
     };
 
+    // Called on transitions only. Do not record titles, names, or process IDs.
+    pub(crate) fn foreground_kind() -> &'static str {
+        use windows_sys::Win32::{
+            Foundation::CloseHandle,
+            Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY},
+            System::Threading::{
+                GetCurrentProcessId, OpenProcess, OpenProcessToken,
+                PROCESS_QUERY_LIMITED_INFORMATION,
+            },
+            UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId},
+        };
+        unsafe {
+            let window = GetForegroundWindow();
+            if window.is_null() {
+                return "none";
+            }
+            let mut pid = 0;
+            GetWindowThreadProcessId(window, &mut pid);
+            if pid == GetCurrentProcessId() {
+                return "self";
+            }
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if process.is_null() {
+                return "unknown";
+            }
+            let mut token = ptr::null_mut();
+            let opened = OpenProcessToken(process, TOKEN_QUERY, &mut token);
+            CloseHandle(process);
+            if opened == 0 {
+                return "unknown";
+            }
+            let mut elevation = TOKEN_ELEVATION::default();
+            let mut bytes = 0;
+            let ok = GetTokenInformation(
+                token,
+                TokenElevation,
+                (&mut elevation as *mut TOKEN_ELEVATION).cast(),
+                size_of::<TOKEN_ELEVATION>() as u32,
+                &mut bytes,
+            );
+            CloseHandle(token);
+            if ok == 0 {
+                "unknown"
+            } else if elevation.TokenIsElevated != 0 {
+                "elevated"
+            } else {
+                "standard"
+            }
+        }
+    }
+
     // Capture threads can overlap briefly during restart. An old monitor must
     // not unregister the new thread's keyboard sink when it is dropped.
     static REGISTRATION_OWNER: Mutex<usize> = Mutex::new(0);
@@ -170,6 +300,7 @@ mod platform {
     pub(crate) struct KeyboardMonitor {
         window: HWND,
         win_ticks: std::cell::Cell<[u32; 4]>,
+        presses: std::cell::Cell<u32>,
         raw_tick: Arc<AtomicU32>,
         physical: Mutex<crate::shortcut_keys::ShortcutKeys>,
         shared_keys: Arc<Mutex<crate::shortcut_keys::ShortcutKeys>>,
@@ -230,6 +361,7 @@ mod platform {
             Some(Self {
                 window,
                 win_ticks: std::cell::Cell::default(),
+                presses: std::cell::Cell::default(),
                 raw_tick,
                 physical,
                 shared_keys,
@@ -292,7 +424,11 @@ mod platform {
                             key => key,
                         };
                         if let Ok(mut physical) = self.physical.lock() {
-                            physical.observe(key, keyboard.Flags & 1 == 0);
+                            let down = keyboard.Flags & 1 == 0;
+                            if down && !physical.is_pressed(key) {
+                                self.presses.set(self.presses.get().wrapping_add(1));
+                            }
+                            physical.observe(key, down);
                         }
                     }
                 }
@@ -306,6 +442,10 @@ mod platform {
                     message.lParam,
                 );
             }
+        }
+
+        pub(crate) fn presses(&self) -> u32 {
+            self.presses.get()
         }
 
         pub(crate) fn win_ticks(&self) -> [u32; 4] {
@@ -344,11 +484,86 @@ mod platform {
 }
 
 #[cfg(target_os = "windows")]
-pub(crate) use platform::KeyboardMonitor;
+pub(crate) use platform::{foreground_kind, KeyboardMonitor};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_requires_no_key_and_never_fabricates_a_verified_callback() {
+        let mut recovery = KeyboardCaptureRecovery::default();
+        let now = Instant::now();
+        assert_eq!(
+            recovery.action(now, false, false, false),
+            RecoveryAction::Wait
+        );
+        assert_eq!(
+            recovery.action(now, false, false, true),
+            RecoveryAction::AutomaticRepair
+        );
+        assert_eq!(
+            recovery.action(now, false, false, true),
+            RecoveryAction::Wait
+        );
+        assert_eq!(
+            recovery.action(now, false, true, true),
+            RecoveryAction::RetryCrossing
+        );
+        assert_eq!(
+            recovery.action(now, true, true, true),
+            RecoveryAction::Verified
+        );
+    }
+
+    #[test]
+    fn one_unmatched_press_can_protect_remote_without_reinstalling() {
+        let now = Instant::now();
+        let mut gap = KeyboardHookWatchdog::default();
+        let mut evidence = KeyboardEvidence::default();
+        evidence.reset(100, 10);
+        for ms in [0, 100, 350, 1000, 10_000] {
+            let at = now + Duration::from_millis(ms);
+            let raw = 300 + ms as u32;
+            assert_eq!(gap.observe(100, raw, at), ms >= 100);
+            assert!(!evidence.observe(100, raw, 11, at));
+        }
+        assert!(evidence.observe(100, 10_400, 12, now + Duration::from_millis(10_100)));
+        evidence.reset(0, 12);
+        assert!(!evidence.observe(0, 10_400, 12, now + Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn clearing_pre_gap_timestamp_preserves_press_evidence() {
+        let mut evidence = KeyboardEvidence::default();
+        let now = Instant::now();
+        evidence.reset(100, 10);
+        assert!(!evidence.observe(100, 250, 11, now));
+        evidence.clear_stale_hook(100);
+        assert!(!evidence.observe(0, 300, 11, now + Duration::from_millis(120)));
+        assert!(evidence.observe(0, 650, 12, now + Duration::from_millis(400)));
+    }
+
+    #[test]
+    fn delayed_callback_cancels_repair_even_after_two_presses() {
+        let mut evidence = KeyboardEvidence::default();
+        let now = Instant::now();
+        assert!(!evidence.observe(0, 100, 1, now));
+        assert!(!evidence.observe(0, 200, 2, now + Duration::from_millis(120)));
+        assert!(!evidence.observe(201, 200, 2, now + Duration::from_millis(390)));
+        assert!(!evidence.observe(201, 500, 3, now + Duration::from_millis(500)));
+        assert!(!evidence.observe(201, 500, 3, now + Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn multiple_presses_in_one_drain_and_wrapping_counters_work() {
+        let mut evidence = KeyboardEvidence::default();
+        let now = Instant::now();
+        evidence.reset(0, u32::MAX);
+        assert!(!evidence.observe(0, 222, 1, now));
+        assert!(evidence.observe(0, 222, 1, now + Duration::from_millis(350)));
+        assert!(!evidence.observe(300, 445, 2, now + Duration::from_millis(400)));
+    }
 
     #[test]
     fn recurring_failures_back_off_even_after_one_good_callback() {

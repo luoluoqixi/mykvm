@@ -46,7 +46,7 @@ impl KeyboardCapture {
         let capture_owner = Arc::clone(&owner);
         let idle = Arc::new(AtomicBool::new(false));
         let worker_idle = Arc::clone(&idle);
-        let (ready_tx, ready_rx) = mpsc::channel();
+        let (ready_tx, ready_rx) = mpsc::sync_channel(0);
         let thread = thread::Builder::new()
             .name("mykvm-keyboard-capture".into())
             .spawn(move || {
@@ -56,7 +56,6 @@ impl KeyboardCapture {
                 unsafe {
                     PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, 0);
                 }
-                owner.store(id, Ordering::Relaxed);
                 let mut hook =
                     unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, callback, std::ptr::null_mut(), 0) };
                 if hook.is_null() {
@@ -64,19 +63,29 @@ impl KeyboardCapture {
                         "failed to install Windows keyboard hook: {}",
                         std::io::Error::last_os_error()
                     );
-                    let _ = owner.compare_exchange(id, 0, Ordering::Relaxed, Ordering::Relaxed);
                     let _ = ready_tx.send(Err(error));
                     return;
                 }
-                let _ = ready_tx.send(Ok(()));
+                // Keep the previous worker authoritative until the replacement
+                // is installed. Only the selected owner may route input.
+                let previous = owner.swap(id, Ordering::Relaxed);
+                if ready_tx.send(Ok(())).is_err() {
+                    let _ = owner.compare_exchange(id, previous, Ordering::Relaxed, Ordering::Relaxed);
+                    remove_hook(hook);
+                    return;
+                }
                 let mut last_desktop_check = std::time::Instant::now();
                 let mut desktop_default = true;
                 let mut monitor = None;
                 let mut watchdog = crate::windows_keyboard_monitor::KeyboardHookWatchdog::default();
                 let mut recovery = crate::windows_keyboard_monitor::KeyboardCaptureRecovery::default();
+                let mut evidence = crate::windows_keyboard_monitor::KeyboardEvidence::default();
                 while !worker_stop.load(Ordering::Relaxed) {
                     let idle = worker_idle.load(Ordering::Relaxed);
                     if idle && monitor.is_none() {
+                        watchdog.reset(0);
+                        evidence.reset(0, 0);
+                        recovery.reset();
                         if let Some((_, raw, keys)) = crate::input::keyboard_hook_health() {
                             monitor =
                                 crate::windows_keyboard_monitor::KeyboardMonitor::new(raw, keys);
@@ -100,11 +109,13 @@ impl KeyboardCapture {
                                 DispatchMessageW(&message);
                             }
                         }
-                        if idle && desktop_default {
+                        if idle && worker_idle.load(Ordering::Relaxed) && desktop_default {
                             if let Some((tick, raw, _)) = crate::input::keyboard_hook_health() {
                                 let raw_tick = raw.load(Ordering::Relaxed);
                                 let now = std::time::Instant::now();
-                                if watchdog.observe(tick, raw_tick, now) && recovery.rebuild_due(now) {
+                                let count = monitor.as_ref().map_or(0, |m| m.presses());
+                                let sustained = evidence.observe(tick, raw_tick, count, now);
+                                if watchdog.observe(tick, raw_tick, now) && sustained && recovery.rebuild_due(now) {
                                     if let Some(monitor) = &monitor {
                                         monitor.reconcile_physical_keys();
                                     }
@@ -121,6 +132,7 @@ impl KeyboardCapture {
                                         remove_hook(hook);
                                         hook = replacement;
                                         watchdog.reset(raw_tick);
+                                        evidence.reset(tick, count);
                                         log::warn!("reinstalled the idle keyboard shortcut observer");
                                     }
                                 }
@@ -147,6 +159,8 @@ impl KeyboardCapture {
                 Err(error)
             }
             Err(error) => {
+                // Release a racing rendezvous sender before joining it.
+                drop(ready_rx);
                 capture.stop();
                 Err(format!(
                     "keyboard capture worker did not become ready: {error}"
@@ -162,16 +176,15 @@ impl KeyboardCapture {
         callback: HOOKPROC,
     ) -> Result<Self, String> {
         let id = unsafe { GetCurrentThreadId() };
-        owner.store(id, Ordering::Relaxed);
         let hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, callback, std::ptr::null_mut(), 0) };
         if hook.is_null() {
             let error = format!(
                 "failed to install Windows keyboard hook on the capture thread: {}",
                 std::io::Error::last_os_error()
             );
-            let _ = owner.compare_exchange(id, 0, Ordering::Relaxed, Ordering::Relaxed);
             return Err(error);
         }
+        owner.store(id, Ordering::Relaxed);
         Ok(Self {
             stop: Arc::new(AtomicBool::new(false)),
             thread: None,

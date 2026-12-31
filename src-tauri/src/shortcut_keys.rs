@@ -18,6 +18,10 @@ pub(crate) struct Modifiers {
 }
 
 impl ShortcutKeys {
+    pub(crate) fn is_pressed(&self, key: u16) -> bool {
+        contains(&self.physical_down, key)
+    }
+
     pub(crate) fn observe(&mut self, key: u16, down: bool) {
         let mask = modifier_bit(key);
         if down {

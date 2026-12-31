@@ -187,8 +187,15 @@ impl MainView {
                 HookStatus::Recovering => (
                     Tag::warning(),
                     locale.label(
-                        "已退回本机 · 等待键盘回调",
-                        "Local · Awaiting keyboard callback",
+                        "跨屏已暂停 · 键盘回调缺失",
+                        "Crossing paused · Keyboard callback missing",
+                    ),
+                ),
+                HookStatus::RetryUnverified => (
+                    Tag::warning(),
+                    locale.label(
+                        "可重试跨屏 · 按键可能留在本机",
+                        "Retry enabled · Keys may stay local",
                     ),
                 ),
                 HookStatus::WinKeyUnverified => (
@@ -218,6 +225,17 @@ impl MainView {
                 _ => text.to_string(),
             };
             row = row.child(tag.small().child(text));
+            #[cfg(target_os = "windows")]
+            if self.input_status.hook == HookStatus::Recovering {
+                row = row.child(
+                    Button::new("retry-keyboard-capture")
+                        .small()
+                        .outline()
+                        .icon(IconName::RefreshCw)
+                        .label(locale.label("重试跨屏", "Retry crossing"))
+                        .on_click(cx.listener(|_, _, _, _| crate::input::request_keyboard_retry())),
+                );
+            }
         }
         row.child(div().flex_1())
             .child(muted(concat!("GPUI v", env!("CARGO_PKG_VERSION")), cx))
@@ -247,6 +265,8 @@ mod tests {
         assert_eq!(Route::controller(true, "ready", status), Route::Remote);
         status.hook = HookStatus::Recovering;
         assert_eq!(Route::controller(true, "ready", status), Route::Local);
+        status.hook = HookStatus::RetryUnverified;
+        assert_eq!(Route::controller(true, "ready", status), Route::Remote);
         status.hook = HookStatus::WinKeyUnverified;
         assert_eq!(Route::controller(true, "ready", status), Route::Remote);
         status.hook = HookStatus::Verified(1);

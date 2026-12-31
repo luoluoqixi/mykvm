@@ -4,6 +4,7 @@ pub(crate) enum HookStatus {
     Waiting,
     Verified(u32),
     Recovering,
+    RetryUnverified,
     WinKeyUnverified,
     MonitorUnavailable,
     Suspended,
@@ -21,14 +22,22 @@ pub(crate) fn remote_keyboard_link() -> Option<quic_transport::KeyboardLink> {
     None
 }
 
+#[cfg(target_os = "windows")]
+pub(crate) fn request_keyboard_retry() {
+    if let Some(context) = windows_capture_context() {
+        if context.keyboard_recovering.load(Ordering::Relaxed)
+            && !context.capture_stop.load(Ordering::Relaxed)
+        {
+            context.keyboard_retry_requested.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
 pub(crate) fn hook_status() -> HookStatus {
     #[cfg(target_os = "windows")]
     if let Some(context) = windows_capture_context() {
         if context.capture_stop.load(Ordering::Relaxed) {
             return HookStatus::Inactive;
-        }
-        if context.keyboard_recovering.load(Ordering::Relaxed) {
-            return HookStatus::Recovering;
         }
         if context.local_capture_hold.load(Ordering::Relaxed)
             || crate::input_guard::screenshot_is_active(&context.input_guard)
@@ -42,6 +51,12 @@ pub(crate) fn hook_status() -> HookStatus {
         }
         if !context.keyboard_monitor_ready.load(Ordering::Relaxed) {
             return HookStatus::MonitorUnavailable;
+        }
+        if context.keyboard_recovering.load(Ordering::Relaxed) {
+            return HookStatus::Recovering;
+        }
+        if context.keyboard_retry_unverified.load(Ordering::Relaxed) {
+            return HookStatus::RetryUnverified;
         }
         if context.win_key_missing.load(Ordering::Relaxed) {
             return HookStatus::WinKeyUnverified;
